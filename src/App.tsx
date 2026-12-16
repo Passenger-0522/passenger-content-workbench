@@ -193,7 +193,14 @@ export const App: React.FC = () => {
                 {activeTab === 'projects' && <ProjectStudio onRefreshKpi={refreshKpi} initialProjectId={selectedProjectId} initialPlatform={projectInitialPlatform} initialProjects={projects} onOpenInMaitian={pid => openProject(pid, 'maitian')} />}
                 {activeTab === 'maitian' && <MaitianStudio projects={projects} initialProjectId={selectedProjectId} onRefreshProjects={() => { refreshKpi(); refreshBenchmarks(); }} onJumpToProject={pid => openProject(pid)} />}
                 {activeTab === 'mobile' && <MobileSyncPanel />}
-                {activeTab === 'sources' && <SourceStudio onGoToTopic={tid => openTopic(tid)} />}
+                {activeTab === 'sources' && (
+                  <SourceStudio
+                    onGoToTopic={tid => openTopic(tid)}
+                    onRefreshProjects={refreshKpi}
+                    onOpenProject={pid => openProject(pid)}
+                    onOpenInMaitian={pid => openProject(pid, 'maitian')}
+                  />
+                )}
                 {activeTab === 'leads' && <LeadStudio leads={leads} projects={projects} onRefreshLeads={refreshLeads} />}
                 {activeTab === 'receipts' && <ReceiptStudio />}
 

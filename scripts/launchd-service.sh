@@ -29,7 +29,7 @@ if [[ ! -f "$TSX_CLI" ]]; then
   exit 1
 fi
 
-FULL_PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$NODE_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+FULL_PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/Documents/Playground/bin:$NODE_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 write_plist() {
   mkdir -p "$PLIST_DIR" "$LOG_DIR"

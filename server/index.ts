@@ -47,6 +47,10 @@ import {
   getVelocityRadar, normalizePlatformKey, recordWorkSnapshots, upsertBenchmarkWork,
 } from './services/velocityRadar.js';
 import {
+  compileTranscriptToPlatforms, deleteVideoTranscriptRecord, extractVideoTranscript,
+  getVideoTranscriptHistory, getVideoTranscriptRuntimeStatus,
+} from './services/videoTranscriptEngine.js';
+import {
   checkPlatformSyncTick, getPlatformSyncState, getSyncRuntimeMeta,
   runFivePlatformAutoSync, savePlatformSyncState, SYNC_PLATFORMS, SyncPlatformId,
 } from './services/platformSyncEngine.js';
@@ -1146,6 +1150,51 @@ app.delete('/api/factory/evolve/exemplar/:id', route('移除声线范本失败',
 
 app.post('/api/factory/evolve/proposals/:id/dismiss', route('忽略进化提案失败', (req, res) => {
   res.json({ success: true, proposal: dismissEvolutionProposal(req.params.id) });
+}));
+
+// --- 19. Video URL -> Transcript -> 100x Multi-Platform Rewrite Pipeline ---
+app.get('/api/video/transcripts', route('获取视频口播历史失败', (_req, res) => {
+  res.json({
+    runtime: getVideoTranscriptRuntimeStatus(),
+    items: getVideoTranscriptHistory(),
+  });
+}));
+app.post('/api/video/transcribe', route('提取视频口播逐字稿失败', async (req, res) => {
+  const { input, url, proofread = true, preferSubtitles = true, useBrowserCookies = false, saveToSources = true } = req.body || {};
+  const rawInput = cleanStr(input) || cleanStr(url);
+  if (!rawInput) return res.status(400).json({ error: '请粘贴视频链接或分享文案' });
+  const record = await extractVideoTranscript({
+    input: rawInput,
+    proofread: proofread !== false,
+    preferSubtitles: preferSubtitles !== false,
+    useBrowserCookies: Boolean(useBrowserCookies),
+    saveToSources: saveToSources !== false,
+  });
+  res.json({ success: true, record });
+}));
+app.post('/api/video/transcripts/compile', route('口播逐字稿一键改写多平台失败', async (req, res) => {
+  const { transcriptId, title, transcript, url, author, userAngle, platforms, useModel = true, model, exportMaitian = false } = req.body || {};
+  if (!cleanStr(transcriptId) && !cleanStr(transcript)) {
+    return res.status(400).json({ error: '请提供 transcriptId 或逐字稿正文' });
+  }
+  const result = await compileTranscriptToPlatforms({
+    transcriptId: cleanStr(transcriptId),
+    title: cleanStr(title),
+    transcript: typeof transcript === 'string' ? transcript : undefined,
+    url: cleanStr(url),
+    author: cleanStr(author),
+    userAngle: cleanStr(userAngle),
+    platforms: Array.isArray(platforms) ? platforms : undefined,
+    useModel: useModel !== false,
+    model: cleanStr(model),
+    exportMaitian: Boolean(exportMaitian),
+  });
+  res.json({ success: true, ...result });
+}));
+app.delete('/api/video/transcripts/:id', route('删除视频口播记录失败', (req, res) => {
+  return deleteVideoTranscriptRecord(req.params.id)
+    ? res.json({ success: true })
+    : res.status(404).json({ error: '口播记录不存在' });
 }));
 
 // --- Single-Process Production Frontend Hosting (dist/) ---

@@ -57,6 +57,7 @@ data/analytics_history.json
 data/search_history.json
 data/platform_sync_state.json
 data/cloud_ops_sync_state.json
+data/video_transcripts.json
 
 # Cloudflare Wrangler local cache
 .wrangler/

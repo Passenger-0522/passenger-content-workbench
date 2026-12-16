@@ -3,9 +3,13 @@ import React, { useState, useEffect } from 'react';
 import { Link, Plus, Sparkles, ExternalLink, RefreshCw, FolderPlus } from 'lucide-react';
 import { ArticleSource } from '../types';
 import { api } from '../api';
+import { VideoTranscriptPipeline } from './VideoTranscriptPipeline';
 
 interface SourceStudioProps {
   onGoToTopic?: (topicId: string) => void;
+  onRefreshProjects?: () => void;
+  onOpenProject?: (projectId: string) => void;
+  onOpenInMaitian?: (projectId: string) => void;
 }
 
 const INPUT_CLS = 'field';
@@ -25,7 +29,9 @@ const ModalShell: React.FC<{ title: React.ReactNode; onClose: () => void; onSubm
   </div>
 );
 
-export const SourceStudio: React.FC<SourceStudioProps> = ({ onGoToTopic }) => {
+export const SourceStudio: React.FC<SourceStudioProps> = ({
+  onGoToTopic, onRefreshProjects, onOpenProject, onOpenInMaitian,
+}) => {
   const [sources, setSources] = useState<ArticleSource[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -103,11 +109,18 @@ export const SourceStudio: React.FC<SourceStudioProps> = ({ onGoToTopic }) => {
   return (
     <div className="studio-page">
       <PageHeader eyebrow="素材库 · 原文留档" title="来源资料与爆款拆解"
-        description="保留原文，分开记录证据与推论。提炼行动清单后，可直接转为选题。">
+        description="保留原文，分开记录证据与推论。支持粘贴视频链接秒提口播并一键并发改写多平台。">
         <button onClick={() => setModal('add')} className="btn-primary">
           <Plus className="w-4 h-4" />收藏新文章 / 链接
         </button>
       </PageHeader>
+
+      <VideoTranscriptPipeline
+        onSourceCreated={loadSources}
+        onRefreshProjects={onRefreshProjects}
+        onOpenProject={onOpenProject}
+        onOpenInMaitian={onOpenInMaitian}
+      />
 
       <div className="grid grid-cols-12 gap-5">
         <div className="col-span-12 lg:col-span-4 panel p-3.5 space-y-2.5">

@@ -241,4 +241,12 @@ export const api = {
   analyzeFactoryTelemetry: () => post<any>('/factory/evolve/analyze', {}, '流量归因分析失败'),
   applyEvolutionProposal: (id: string) => post<any>(`/factory/evolve/proposals/${id}/apply`, {}, '应用 Skill 进化提案失败'),
   dismissEvolutionProposal: (id: string) => post<any>(`/factory/evolve/proposals/${id}/dismiss`, {}, '忽略进化提案失败'),
+
+  // Video URL -> Transcript -> Multi-Platform Rewrite Pipeline
+  getVideoTranscripts: () => get<any>('/video/transcripts', '加载视频口播记录失败'),
+  extractVideoTranscript: (payload: { input: string; proofread?: boolean; preferSubtitles?: boolean; useBrowserCookies?: boolean; saveToSources?: boolean }) =>
+    post<{ success: boolean; record: any }>('/video/transcribe', payload, '提取视频口播失败'),
+  compileVideoTranscript: (payload: { transcriptId?: string; title?: string; transcript?: string; url?: string; author?: string; userAngle?: string; platforms?: string[]; useModel?: boolean; model?: string; exportMaitian?: boolean }) =>
+    post<any>('/video/transcripts/compile', payload, '口播一键改写多平台失败'),
+  deleteVideoTranscript: (id: string) => del<{ success: boolean }>(`/video/transcripts/${id}`, '删除口播记录失败'),
 };
