@@ -1,102 +1,203 @@
-import express from 'express';
-import cors from 'cors';
+import express, { Request, Response, RequestHandler } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
-import { db, Topic, Post, parseFansCount, getDataDir } from './db.js';
+import { db, parseFansCount, getDataDir } from './db.js';
 import {
-  fetchTikHubTrends,
-  getSchedulerState,
-  saveSchedulerState,
-  runDailyScheduledSearch,
-  checkSchedulerTick,
-  getSearchTraces
+  fetchTikHubTrends, getSchedulerState, saveSchedulerState,
+  runDailyScheduledSearch, checkSchedulerTick, getSearchTraces,
 } from './services/tikhub.js';
-import {
-  checkFfmpegAvailability,
-  composeImagesToVideo,
-  getFfmpegPath,
-  validateVideoIntegrity
-} from './services/video.js';
-import {
-  generateTopicsFromTrends,
-  generateOutlinesForTopic,
-  extractPersonaFromSamples,
-  generatePostWithPersona,
-  polishPostContent
-} from './services/gemini.js';
+import { checkFfmpegAvailability, composeImagesToVideo, validateVideoIntegrity } from './services/video.js';
+import { synthesizeGeminiSpeech } from './services/geminiTts.js';
+import { generateCoverWithGeminiCli, generateOutlinesForTopic, getGeminiCliStatus, polishPostContent } from './services/gemini.js';
 import { cleanWithLessAiTone, getSkillDocument } from './services/lessAiTone.js';
+import { checkCopywriting, autoCleanCopywriting, getCopywritingRuleSummary } from './services/copywritingGuard.js';
 import { generateMatrixPack } from './services/matrix.js';
 import { handoffService, inspectImageDimensions } from './services/handoff.js';
+import {
+  validateMaitianPlatformCopy, validateMaitianBundleObject,
+  exportProjectToMaitianBundle, listMaitianBundles,
+} from './services/maitianBundle.js';
+import {
+  CREATOR_PLATFORMS, getMaitianRuntimeStatus, launchMaitianChrome, restartMaitianChrome,
+  checkCreatorLoginStates, openPublishTabsForBundle, getSavedMaitianAnalytics,
+  collectMaitianAnalytics, collectSinglePostByUrl, deleteSavedPostMetric,
+  getMaitianProxyConfig, saveMaitianProxyConfig, buildMaitianPacScript, probeMaitianChromeExitIps,
+} from './services/maitianRunner.js';
+import {
+  startMaitianAutoFill, getMaitianAutoFillJob, stopMaitianAutoFill, focusMaitianAutoFillTab,
+} from './services/maitianAutoFill.js';
+import { getAllLiveSkillsSummary } from './services/skillRuntime.js';
+import {
+  adoptResearchDossier, checkDailyHunterTick, getDailyHunterState, getIntelSignals,
+  ingestIntelSignal, previewIntelSource, researchCustomTopic, runDualCoreIntelSweep, saveDailyHunterState,
+  shareOrSearchCustomInterest, updateIntelSignalStatus,
+} from './services/intelEngine.js';
+import { compileProjectParallel } from './services/compilerEngine.js';
+import {
+  analyzeTelemetryAndProposeSpinouts, applyEvolutionProposal, dismissEvolutionProposal,
+  getEvolutionEvents, getEvolutionProposals, promoteExemplarDirect, recordEditDiff,
+  recordTriageFeedback, removeGoldenExemplar,
+} from './services/evolveEngine.js';
+import {
+  checkNightlyXSyncTick, getXSyncStatus, saveXSyncState, syncExternalXPosts,
+} from './services/xSyncEngine.js';
+import {
+  getVelocityRadar, normalizePlatformKey, recordWorkSnapshots, upsertBenchmarkWork,
+} from './services/velocityRadar.js';
+import {
+  checkPlatformSyncTick, getPlatformSyncState, getSyncRuntimeMeta,
+  runFivePlatformAutoSync, savePlatformSyncState, SYNC_PLATFORMS, SyncPlatformId,
+} from './services/platformSyncEngine.js';
+import {
+  buildMobileSnapshot, checkCloudOpsSyncTick, getDesktopMobileGatewayInfo, getMobilePostDetail,
+  invalidateMobileSnapshotCache, pushSnapshotToCloudflare, rotateMobileAccessKey, startMobileGatewayServer,
+} from './services/mobileGateway.js';
 
 dotenv.config();
 
 const app = express();
-const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3001;
-
-function isLoopbackHostHeader(host?: string): boolean {
-  if (!host) return false;
-  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host);
-}
-
-function isLoopbackAddress(ip?: string): boolean {
-  if (!ip) return false;
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-}
-
-// Strict loopback-only CORS, Host and Origin check (PRD Boundary & Codex Round 3)
-app.use((req, res, next) => {
-  const host = req.headers.host;
-  const remoteIp = req.socket?.remoteAddress;
-
-  if (!isLoopbackHostHeader(host) || !isLoopbackAddress(remoteIp)) {
-    return res.status(403).json({ error: 'Forbidden: loopback connection and valid loopback host required' });
-  }
-
-  const origin = req.headers.origin;
-  if (origin) {
-    const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
-    if (!isLoopback) {
-      return res.status(403).json({ error: 'CORS forbidden: untrusted web origin cannot access API' });
-    }
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-workbench-token');
-  }
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(204);
-  }
-  next();
-});
-
-app.use(express.json({ limit: '15mb' }));
-
-// Local write API authentication & loopback session handshake (PRD 11.3 & Extended Review Point 5)
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
 const LOCAL_SESSION_TOKEN = process.env.WORKBENCH_SESSION_TOKEN || crypto.randomBytes(32).toString('hex');
+const ALLOWED_VARIANT_PLATFORMS = new Set(['x', 'xiaohongshu', 'gzh', 'douyin', 'channels']);
+const MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+const isLoopbackHostHeader = (host?: string) => Boolean(host && /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host));
+const isLoopbackAddress = (ip?: string) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+const isLoopbackOrigin = (origin: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+const cleanStr = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+const optNum = (v: unknown) => (v !== undefined && v !== null && v !== '' ? Number(v) : undefined);
 
 function isAuthorizedToken(headerValue?: string): boolean {
   if (!headerValue || typeof headerValue !== 'string') return false;
   const token = headerValue.startsWith('Bearer ') ? headerValue.slice(7).trim() : headerValue.trim();
   if (!token) return false;
-  const tokenBuf = Buffer.from(token);
-  const secretBuf = Buffer.from(LOCAL_SESSION_TOKEN);
-  if (tokenBuf.length !== secretBuf.length) return false;
-  return crypto.timingSafeEqual(tokenBuf, secretBuf);
+  const a = Buffer.from(token);
+  const b = Buffer.from(LOCAL_SESSION_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+const route = (
+  fallbackError: string,
+  fn: (req: Request<Record<string, string>>, res: Response) => unknown,
+  errExtra?: Record<string, unknown>
+): RequestHandler => async (req, res) => {
+  try {
+    await fn(req as Request<Record<string, string>>, res);
+  } catch (err: any) {
+    const status = typeof err?.statusCode === 'number' ? err.statusCode : 500;
+    res.status(status).json({ ...errExtra, error: err?.message || fallbackError });
+  }
+};
+
+const sendOr404 = (res: Response, value: unknown, notFoundMsg: string) =>
+  value ? res.json(value) : res.status(404).json({ error: notFoundMsg });
+
+const sendMarkdown = (res: Response, filename: string, lines: string[]) => {
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(lines.join('\n'));
+};
+
+interface ContainedCheck {
+  realTarget?: string;
+  status?: number;
+  reason?: 'traversal' | 'not_found' | 'symlink' | 'error';
+}
+
+function resolveContainedFile(rootDir: string, targetPath: string, allowEqual = false): ContainedCheck {
+  const within = (base: string, p: string) => p.startsWith(base + path.sep) || (allowEqual && p === base);
+  if (!within(rootDir, targetPath)) return { status: 403, reason: 'traversal' };
+  if (!fs.existsSync(targetPath)) return { status: 404, reason: 'not_found' };
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realTarget = fs.realpathSync(targetPath);
+    if (!within(realRoot, realTarget)) return { status: 403, reason: 'symlink' };
+    return { realTarget };
+  } catch {
+    return { status: 403, reason: 'error' };
+  }
+}
+
+const ASSET_ERR = { traversal: 'Forbidden: path traversal', not_found: 'Asset not found', symlink: 'Forbidden: symlink escape', error: 'Forbidden' } as const;
+const RECEIPT_ERR = { traversal: '禁止路径穿越访问', not_found: '回执不存在', symlink: '禁止符号链接越权访问', error: '回执文件读取失败' } as const;
+
+function serveSafeAsset(...subDirs: string[]): RequestHandler {
+  return (req, res) => {
+    const baseDir = path.resolve(db.getDataDir ? db.getDataDir() : path.resolve(process.cwd(), 'data'), ...subDirs);
+    const safePath = path.resolve(baseDir, '.' + req.path);
+    const check = resolveContainedFile(baseDir, safePath, true);
+    if (!check.realTarget) return res.status(check.status || 403).send(ASSET_ERR[check.reason || 'error']);
+    res.sendFile(safePath);
+  };
+}
+
+function rejectIfVariantIncomplete(res: Response, format: string, covers: any[], hasVideo: boolean, currentStatus?: string): boolean {
+  const missing: string[] = [];
+  const validCovers = (covers || []).filter((c: any) => c?.verifiedOnDisk || c?.url);
+  if ((format === 'image_text' || format === 'video') && validCovers.length === 0) missing.push('covers');
+  if (format === 'video' && !hasVideo) missing.push('video');
+  if (missing.length === 0) return false;
+  res.status(400).json({
+    error: `变体尚未齐套，无法标记为已就绪 (ready)：缺少必要素材 [${missing.join(', ')}]`,
+    missing, missingAssets: missing,
+    ...(currentStatus !== undefined ? { status: currentStatus } : {}),
+  });
+  return true;
+}
+
+function getCurrentRevision(proj: any) {
+  const curRevNum = proj.masterDraft?.currentRev || 1;
+  const revisions = proj.masterDraft?.revisions || [];
+  const curRev = revisions.find((r: any) => r.rev === curRevNum) || revisions[revisions.length - 1];
+  return {
+    curRevNum, curRev, currentBody: curRev?.content || '',
+    sourceUrls: proj.sources?.map((s: any) => s.url).filter(Boolean) || [],
+    sourceIds: proj.sources?.map((s: any) => s.id).filter(Boolean) || [],
+  };
+}
+
+function collectRelativeBundleFiles(rootDir: string): Set<string> {
+  const files = new Set<string>();
+  const walk = (dir: string) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(fullPath);
+      else if (entry.isFile()) files.add(path.relative(rootDir, fullPath).split(path.sep).join('/'));
+    }
+  };
+  walk(rootDir);
+  return files;
+}
+
+// --- Security Middleware: Loopback, CORS & Local Token Auth ---
+app.use((req, res, next) => {
+  if (!isLoopbackHostHeader(req.headers.host) || !isLoopbackAddress(req.socket?.remoteAddress)) {
+    return res.status(403).json({ error: 'Forbidden: loopback connection and valid loopback host required' });
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    if (!isLoopbackOrigin(origin)) return res.status(403).json({ error: 'CORS forbidden: untrusted web origin cannot access API' });
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-workbench-token');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+app.use(express.json({ limit: '15mb' }));
+
 app.get('/api/auth/token', (req, res) => {
-  const remoteIp = req.socket?.remoteAddress;
-  const host = req.headers.host;
-  if (!isLoopbackHostHeader(host) || !isLoopbackAddress(remoteIp)) {
+  if (!isLoopbackHostHeader(req.headers.host) || !isLoopbackAddress(req.socket?.remoteAddress)) {
     return res.status(403).json({ error: 'Forbidden: token handshake is loopback-only' });
   }
   res.json({ token: LOCAL_SESSION_TOKEN, loopbackOnly: true });
 });
 
 app.use((req, res, next) => {
-  if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
+  if (MUTATING_METHODS.has(req.method)) {
     const authHeader = (req.headers['x-workbench-token'] as string) || (req.headers['authorization'] as string);
     if (!isAuthorizedToken(authHeader)) {
       return res.status(401).json({ error: 'Unauthorized: local write API requires valid authentication token' });
@@ -105,1222 +206,995 @@ app.use((req, res, next) => {
   next();
 });
 
-// Safe asset serving from data/incoming with path traversal and symlink escape defense
-app.use('/api/assets/incoming', (req, res) => {
-  const incomingDir = path.resolve(db.getDataDir ? db.getDataDir() : path.resolve(process.cwd(), 'data'), 'incoming');
-  const safePath = path.resolve(incomingDir, '.' + req.path);
-  if (!safePath.startsWith(incomingDir + path.sep) && safePath !== incomingDir) {
-    return res.status(403).send('Forbidden: path traversal');
-  }
-  if (!fs.existsSync(safePath)) {
-    return res.status(404).send('Asset not found');
-  }
-  try {
-    const realIncoming = fs.realpathSync(incomingDir);
-    const realTarget = fs.realpathSync(safePath);
-    if (!realTarget.startsWith(realIncoming + path.sep) && realTarget !== realIncoming) {
-      return res.status(403).send('Forbidden: symlink escape');
-    }
-  } catch (_) {
-    return res.status(403).send('Forbidden');
-  }
-  res.sendFile(safePath);
-});
+// --- Safe Asset Serving & Media Upload ---
+app.use('/api/assets/incoming', serveSafeAsset('incoming'));
+app.use('/api/assets/synthesized', serveSafeAsset('media', 'synthesized'));
+app.use('/api/assets/uploads', serveSafeAsset('media', 'uploads'));
 
-// Safe asset serving for synthesized media with symlink escape defense
-app.use('/api/assets/synthesized', (req, res) => {
-  const synthDir = path.resolve(db.getDataDir(), 'media', 'synthesized');
-  const safePath = path.resolve(synthDir, '.' + req.path);
-  if (!safePath.startsWith(synthDir + path.sep) && safePath !== synthDir) {
-    return res.status(403).send('Forbidden: path traversal');
-  }
-  if (!fs.existsSync(safePath)) {
-    return res.status(404).send('Asset not found');
-  }
-  try {
-    const realSynth = fs.realpathSync(synthDir);
-    const realTarget = fs.realpathSync(safePath);
-    if (!realTarget.startsWith(realSynth + path.sep) && realTarget !== realSynth) {
-      return res.status(403).send('Forbidden: symlink escape');
-    }
-  } catch (_) {
-    return res.status(403).send('Forbidden');
-  }
-  res.sendFile(safePath);
-});
+app.post('/api/media/upload', route('上传处理失败', (req, res) => {
+  const { filename, type } = req.body;
+  const data = req.body.data || req.body.base64Data;
+  if (!filename || !data) return res.status(400).json({ error: 'filename 和 data (Base64) 不能为空' });
 
-// Safe asset serving for uploaded media with symlink escape defense
-app.use('/api/assets/uploads', (req, res) => {
   const uploadsDir = path.resolve(db.getDataDir(), 'media', 'uploads');
-  const safePath = path.resolve(uploadsDir, '.' + req.path);
-  if (!safePath.startsWith(uploadsDir + path.sep) && safePath !== uploadsDir) {
-    return res.status(403).send('Forbidden: path traversal');
-  }
-  if (!fs.existsSync(safePath)) {
-    return res.status(404).send('Asset not found');
-  }
-  try {
-    const realUploads = fs.realpathSync(uploadsDir);
-    const realTarget = fs.realpathSync(safePath);
-    if (!realTarget.startsWith(realUploads + path.sep) && realTarget !== realUploads) {
-      return res.status(403).send('Forbidden: symlink escape');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const safeBaseName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const assetId = `asset_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const targetFileName = `${assetId}_${safeBaseName}`;
+  const targetFilePath = path.join(uploadsDir, targetFileName);
+  const buf = Buffer.from(data.includes(',') ? data.split(',')[1] : data, 'base64');
+  fs.writeFileSync(targetFilePath, buf);
+
+  const base = { success: true, assetId, filename: targetFileName, url: `/api/assets/uploads/${targetFileName}`, path: targetFilePath, size: buf.length };
+  const isVid = type === 'video' || ['.mp4', '.mov', '.webm', '.mkv'].includes(path.extname(safeBaseName).toLowerCase());
+  if (isVid) {
+    const integrity = validateVideoIntegrity(targetFilePath);
+    if (!integrity.valid) {
+      try { fs.unlinkSync(targetFilePath); } catch {}
+      return res.status(400).json({ error: integrity.error || '视频文件损坏或格式无效' });
     }
-  } catch (_) {
-    return res.status(403).send('Forbidden');
+    return res.json({ ...base, type: 'video' });
   }
-  res.sendFile(safePath);
-});
-
-// Media upload endpoint with integrity validation
-app.post('/api/media/upload', (req, res) => {
-  try {
-    const filename = req.body.filename;
-    const data = req.body.data || req.body.base64Data;
-    const type = req.body.type;
-    if (!filename || !data) {
-      return res.status(400).json({ error: 'filename 和 data (Base64) 不能为空' });
-    }
-
-    const uploadsDir = path.resolve(db.getDataDir(), 'media', 'uploads');
-    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-
-    const safeBaseName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const ext = path.extname(safeBaseName).toLowerCase();
-    const assetId = 'asset_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-    const targetFileName = `${assetId}_${safeBaseName}`;
-    const targetFilePath = path.join(uploadsDir, targetFileName);
-
-    const base64Data = data.includes(',') ? data.split(',')[1] : data;
-    const buf = Buffer.from(base64Data, 'base64');
-    fs.writeFileSync(targetFilePath, buf);
-
-    const isVid = type === 'video' || ['.mp4', '.mov', '.webm', '.mkv'].includes(ext);
-    if (isVid) {
-      const integrity = validateVideoIntegrity(targetFilePath);
-      if (!integrity.valid) {
-        try { fs.unlinkSync(targetFilePath); } catch (_) {}
-        return res.status(400).json({ error: integrity.error || '视频文件损坏或格式无效' });
-      }
-      return res.json({
-        success: true,
-        assetId,
-        filename: targetFileName,
-        url: `/api/assets/uploads/${targetFileName}`,
-        path: targetFilePath,
-        type: 'video',
-        size: buf.length
-      });
-    } else {
-      const dim = inspectImageDimensions(targetFilePath);
-      if (!dim.valid) {
-        try { fs.unlinkSync(targetFilePath); } catch (_) {}
-        return res.status(400).json({ error: '图片文件损坏或不是有效图片格式' });
-      }
-      return res.json({
-        success: true,
-        assetId,
-        filename: targetFileName,
-        url: `/api/assets/uploads/${targetFileName}`,
-        path: targetFilePath,
-        type: 'image',
-        width: dim.width,
-        height: dim.height,
-        ratio: `${dim.width}:${dim.height}`,
-        size: buf.length
-      });
-    }
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '上传处理失败' });
+  const dim = inspectImageDimensions(targetFilePath);
+  if (!dim.valid) {
+    try { fs.unlinkSync(targetFilePath); } catch {}
+    return res.status(400).json({ error: '图片文件损坏或不是有效图片格式' });
   }
-});
+  res.json({ ...base, type: 'image', width: dim.width, height: dim.height, ratio: `${dim.width}:${dim.height}` });
+}));
 
-// Health check
-app.get('/api/health', (req, res) => {
+// --- Health, Bootstrap & Settings ---
+const DIST_DIR = path.resolve(process.cwd(), 'dist');
+app.get('/api/health', (_req, res) =>
   res.json({
     status: 'ok',
     version: '1.2.0',
     time: new Date().toISOString(),
-    loopbackOnly: true
+    loopbackOnly: true,
+    pid: process.pid,
+    uptimeSec: Math.round(process.uptime()),
+    singleProcessUi: fs.existsSync(path.join(DIST_DIR, 'index.html')),
+  })
+);
+app.get('/api/bootstrap', route('工作台初始化聚合数据加载失败', (_req, res) => {
+  const receipts = handoffService.getAllReceipts();
+  const pendingHandoff = handoffService.scanPendingIncoming();
+  res.json({
+    settings: db.getPublicSettings(), kpi: db.getDashboardPublishStats(), publishRecords: db.getPublishRecords(),
+    projects: db.getProjects(), topics: db.getTopics(), benchmarks: db.getBenchmarkAccounts(),
+    sources: db.getSources(), leads: db.getLeads(), persona: db.getPersona(), posts: db.getPosts(),
+    receiptsCount: Array.isArray(receipts) ? receipts.length : 0,
+    pendingHandoffCount: pendingHandoff.length, copywritingRules: getCopywritingRuleSummary(),
   });
-});
+}));
+app.get('/api/settings', (_req, res) => res.json(db.getPublicSettings()));
+app.post('/api/settings', (req, res) => res.json(db.updateSettings(req.body)));
 
-// ==========================================
-// 1. Settings (Credentials strictly masked per PRD)
-// ==========================================
-app.get('/api/settings', (req, res) => {
-  // Settings API must NEVER return plain credentials!
-  res.json(db.getPublicSettings());
-});
-
-app.post('/api/settings', (req, res) => {
-  const updated = db.updateSettings(req.body);
-  res.json(updated);
-});
-
-// ==========================================
-// 2. Chat Capture (workbench-capture protocol)
-// ==========================================
-app.post('/api/capture', (req, res) => {
-  try {
-    const { rawInput, title, sourceUrl, platform } = req.body;
-    if (!rawInput || !rawInput.trim()) {
-      return res.status(400).json({ error: '原始输入内容不能为空' });
-    }
-    const result = handoffService.captureChatInput(rawInput, { title, sourceUrl, platform });
-    res.json({
-      success: true,
-      receipt: result.receipt,
-      topic: result.topic,
-      project: result.project
-    });
-  } catch (err: any) {
-    console.error('Chat capture error:', err);
-    res.status(500).json({ error: err.message || '对话捕获入库失败' });
-  }
-});
-
-// ==========================================
-// 3. Double-Client Handoff Tasks & Incoming
-// ==========================================
-app.post('/api/handoff/export', (req, res) => {
-  try {
-    const { projectId, taskType, executionParty, targetPlatform, visualRequirements, references } = req.body;
-    if (!projectId) {
-      return res.status(400).json({ error: 'projectId 不能为空' });
-    }
-    const exported = handoffService.exportTask({
-      projectId,
-      taskType: taskType || 'image_generation',
-      executionParty: executionParty || 'codex',
-      targetPlatform,
-      visualRequirements,
-      references
-    });
-    res.json({ success: true, ...exported });
-  } catch (err: any) {
-    console.error('Handoff export error:', err);
-    res.status(500).json({ error: err.message || '导出交接任务失败' });
-  }
-});
-
-app.get('/api/handoff/pending', (req, res) => {
+// --- Chat Capture, Handoff & Receipts ---
+app.post('/api/capture', route('对话捕获入库失败', (req, res) => {
+  const { rawInput, title, sourceUrl, platform } = req.body;
+  if (!rawInput?.trim()) return res.status(400).json({ error: '原始输入内容不能为空' });
+  const { receipt, topic, project } = handoffService.captureChatInput(rawInput, { title, sourceUrl, platform });
+  res.json({ success: true, receipt, topic, project });
+}));
+app.post('/api/handoff/export', route('导出交接任务失败', (req, res) => {
+  const { projectId, taskType = 'image_generation', executionParty = 'codex', targetPlatform, visualRequirements, references } = req.body;
+  if (!projectId) return res.status(400).json({ error: 'projectId 不能为空' });
+  res.json({ success: true, ...handoffService.exportTask({ projectId, taskType, executionParty, targetPlatform, visualRequirements, references }) });
+}));
+app.get('/api/handoff/pending', (_req, res) => {
   const pending = handoffService.scanPendingIncoming();
   res.json({ count: pending.length, pendingImportIds: pending });
 });
-
-app.post('/api/handoff/import/:importId', (req, res) => {
-  try {
-    const receipt = handoffService.importIncoming(req.params.importId);
-    res.json({ success: true, receipt });
-  } catch (err: any) {
-    console.error('Handoff import error:', err);
-    res.status(500).json({ error: err.message || '导入外部产物包失败' });
-  }
-});
-
-app.get('/api/receipts', (req, res) => {
-  res.json(handoffService.getAllReceipts());
-});
-
+app.post('/api/handoff/import/:importId', route('导入外部产物包失败', (req, res) => {
+  res.json({ success: true, receipt: handoffService.importIncoming(req.params.importId) });
+}));
+app.get('/api/receipts', (_req, res) => res.json(handoffService.getAllReceipts()));
 app.get('/api/receipts/:importId', (req, res) => {
-  const receiptFile = path.resolve(getDataDir(), 'receipts', `${req.params.importId}.json`);
-  if (!fs.existsSync(receiptFile)) {
-    return res.status(404).json({ error: '回执不存在' });
+  const importId = req.params.importId;
+  if (!importId || !/^[a-zA-Z0-9._-]+$/.test(importId) || importId.includes('..')) return res.status(400).json({ error: '非法的回执 ID' });
+  const receiptsRoot = path.resolve(getDataDir(), 'receipts');
+  const check = resolveContainedFile(receiptsRoot, path.resolve(receiptsRoot, `${importId}.json`), false);
+  if (!check.realTarget) {
+    return res.status(check.reason === 'error' ? 500 : check.status || 403).json({ error: RECEIPT_ERR[check.reason || 'error'] });
   }
-  const content = JSON.parse(fs.readFileSync(receiptFile, 'utf-8'));
-  res.json(content);
+  try {
+    res.json(JSON.parse(fs.readFileSync(check.realTarget, 'utf-8')));
+  } catch {
+    res.status(500).json({ error: '回执文件读取失败' });
+  }
 });
 
-// ==========================================
-// 4. Content Projects & Platform Variants (PRD v1.2)
-// ==========================================
-app.get('/api/projects', (req, res) => {
-  res.json(db.getProjects());
-});
-
-app.get('/api/projects/:id', (req, res) => {
-  const proj = db.getProject(req.params.id);
-  if (!proj) return res.status(404).json({ error: '项目不存在' });
-  res.json(proj);
-});
-
+// --- Content Projects & Platform Variants ---
+app.get('/api/projects', (_req, res) => res.json(db.getProjects()));
+app.get('/api/projects/:id', (req, res) => sendOr404(res, db.getProject(req.params.id), '项目不存在'));
 app.post('/api/projects', (req, res) => {
   const { title, masterContent, topicId, sources } = req.body;
-  if (!title || !masterContent) {
-    return res.status(400).json({ error: '标题与母稿正文不能为空' });
-  }
-  const created = db.addProject({ title, masterContent, topicId, sources });
-  res.json(created);
+  if (!title || !masterContent) return res.status(400).json({ error: '标题与母稿正文不能为空' });
+  res.json(db.addProject({ title, masterContent, topicId, sources }));
 });
-
-app.patch('/api/projects/:id', (req, res) => {
-  const updated = db.updateProject(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: '项目不存在' });
-  res.json(updated);
-});
-
-app.delete('/api/projects/:id', (req, res) => {
-  const ok = db.deleteProject(req.params.id);
-  if (!ok) return res.status(404).json({ error: '项目不存在' });
-  res.json({ success: true, message: '项目已删除' });
-});
-
+app.patch('/api/projects/:id', (req, res) => sendOr404(res, db.updateProject(req.params.id, req.body), '项目不存在'));
+app.delete('/api/projects/:id', (req, res) =>
+  db.deleteProject(req.params.id) ? res.json({ success: true, message: '项目已删除' }) : res.status(404).json({ error: '项目不存在' })
+);
 app.post('/api/projects/:id/revisions', (req, res) => {
   const { content, author = 'user', changeNote } = req.body;
   if (!content) return res.status(400).json({ error: '正文内容不能为空' });
-  const updated = db.updateProjectMasterDraft(req.params.id, content, author, changeNote);
-  if (!updated) return res.status(404).json({ error: '项目不存在' });
-  res.json(updated);
+  sendOr404(res, db.updateProjectMasterDraft(req.params.id, content, author, changeNote), '项目不存在');
 });
-
 app.post('/api/projects/:id/lock', (req, res) => {
   const proj = db.getProject(req.params.id);
   if (!proj) return res.status(404).json({ error: '项目不存在' });
   const locked = req.body.locked !== false;
-  const revisions = proj.masterDraft.revisions.map((r, idx) => idx === 0 ? { ...r, locked } : r);
-  const updated = db.updateProject(req.params.id, {
-    masterDraft: {
-      ...proj.masterDraft,
-      revisions
-    }
-  });
-  res.json({ success: true, locked, project: updated });
+  const revisions = proj.masterDraft.revisions.map((r, idx) => (idx === 0 ? { ...r, locked } : r));
+  res.json({ success: true, locked, project: db.updateProject(req.params.id, { masterDraft: { ...proj.masterDraft, revisions } }) });
 });
-
 app.post('/api/projects/:id/variants', (req, res) => {
-  const proj = db.getProject(req.params.id);
-  if (!proj) return res.status(404).json({ error: '目标项目不存在' });
-
-  const targetFormat = req.body.format || 'image_text';
-  const targetCovers = req.body.covers || [];
-  let targetStatus = req.body.status || 'draft';
-
-  if (targetStatus === 'ready') {
-    const missing: string[] = [];
-    if (targetFormat === 'image_text') {
-      const validCovers = targetCovers.filter((c: any) => c.verifiedOnDisk || c.url);
-      if (validCovers.length === 0) {
-        missing.push('covers');
-      }
-    } else if (targetFormat === 'video') {
-      const validCovers = targetCovers.filter((c: any) => c.verifiedOnDisk || c.url);
-      if (validCovers.length === 0) {
-        missing.push('covers');
-      }
-      if (!req.body.videoUrl && !req.body.videoPath) {
-        missing.push('video');
-      }
-    }
-    if (missing.length > 0) {
-      // 未齐套版本自动保持草稿/制作中，不冒充已完成完整发布包
-      targetStatus = 'draft';
-    }
+  if (!db.getProject(req.params.id)) return res.status(404).json({ error: '目标项目不存在' });
+  const { platform, format = 'image_text', covers = [], status = 'draft' } = req.body;
+  if (!platform || !ALLOWED_VARIANT_PLATFORMS.has(platform)) {
+    return res.status(400).json({ error: `不支持的平台枚举：${platform}（仅支持 x / xiaohongshu / gzh / douyin / channels）` });
   }
-
+  if (status === 'ready' && rejectIfVariantIncomplete(res, format, covers, Boolean(req.body.videoUrl || req.body.videoPath))) return;
   try {
-    const variant = db.addVariant(req.params.id, { ...req.body, status: targetStatus });
-    res.json(variant);
+    res.json(db.addVariant(req.params.id, { ...req.body, status }));
   } catch (err: any) {
     res.status(404).json({ error: err.message || '目标项目不存在' });
   }
 });
-
 app.get('/api/projects/:id/variants/:variantId', (req, res) => {
   const proj = db.getProject(req.params.id);
   if (!proj) return res.status(404).json({ error: '项目不存在' });
-  const variant = proj.variants?.find(v => v.id === req.params.variantId);
-  if (!variant) return res.status(404).json({ error: '版本不存在' });
-  res.json(variant);
+  sendOr404(res, proj.variants?.find((v) => v.id === req.params.variantId), '版本不存在');
 });
-
 app.patch('/api/projects/:id/variants/:variantId', (req, res) => {
   const proj = db.getProject(req.params.id);
   if (!proj) return res.status(404).json({ error: '项目不存在' });
-  const variant = proj.variants?.find(v => v.id === req.params.variantId);
+  const variant = proj.variants?.find((v) => v.id === req.params.variantId);
   if (!variant) return res.status(404).json({ error: '版本不存在' });
-
-  const targetFormat = req.body.format || variant.format;
-  const targetCovers = req.body.covers !== undefined ? req.body.covers : (variant.covers || []);
-  const targetStatus = req.body.status;
-
-  if (targetStatus === 'ready') {
-    const missing: string[] = [];
-    if (targetFormat === 'image_text') {
-      const validCovers = targetCovers.filter((c: any) => c.verifiedOnDisk || c.url);
-      if (validCovers.length === 0) {
-        missing.push('covers');
-      }
-    } else if (targetFormat === 'video') {
-      const validCovers = targetCovers.filter((c: any) => c.verifiedOnDisk || c.url);
-      if (validCovers.length === 0) {
-        missing.push('covers');
-      }
-      const hasVideo = req.body.videoUrl || req.body.videoPath || variant.videoUrl || variant.videoPath;
-      if (!hasVideo) {
-        missing.push('video');
-      }
-    }
-    if (missing.length > 0) {
-      return res.status(400).json({
-        error: `变体尚未齐套，无法标记为已就绪 (ready)：缺少必要素材 [${missing.join(', ')}]`,
-        missing,
-        status: variant.status
-      });
-    }
+  if (req.body.platform !== undefined && !ALLOWED_VARIANT_PLATFORMS.has(req.body.platform)) {
+    return res.status(400).json({ error: `不支持的平台枚举：${req.body.platform}` });
   }
-
-  const updated = db.updateVariant(req.params.id, req.params.variantId, req.body);
-  if (!updated) return res.status(404).json({ error: '版本不存在' });
-  res.json(updated);
+  if (req.body.status === 'ready') {
+    const format = req.body.format || variant.format;
+    const covers = req.body.covers !== undefined ? req.body.covers : variant.covers || [];
+    const hasVideo = Boolean(req.body.videoUrl || req.body.videoPath || variant.videoUrl || variant.videoPath);
+    if (rejectIfVariantIncomplete(res, format, covers, hasVideo, variant.status)) return;
+  }
+  sendOr404(res, db.updateVariant(req.params.id, req.params.variantId, req.body), '版本不存在');
 });
 
-// ==========================================
-// 5. Publishing Confirmation & Dashboard Stats
-// ==========================================
+// --- Publishing Confirmation & Twitter (X) Studio ---
 app.post('/api/publish/confirm', (req, res) => {
   const { projectId, variantId, externalUrl } = req.body;
-  if (!projectId || !variantId) {
-    return res.status(400).json({ error: 'projectId 和 variantId 不能为空' });
-  }
+  if (!projectId || !variantId) return res.status(400).json({ error: 'projectId 和 variantId 不能为空' });
   const result = db.confirmPublish(projectId, variantId, externalUrl);
-  if (!result) {
-    return res.status(404).json({ error: '项目或版本不存在，无法确认发布' });
-  }
-  res.json({ success: true, ...result });
+  return result ? res.json({ success: true, ...result }) : res.status(404).json({ error: '项目或版本不存在，无法确认发布' });
 });
+app.get('/api/publish/dashboard', (req, res) => res.json(db.getDashboardPublishStats(req.query.dateKey as string)));
+app.get('/api/publish/records', (_req, res) => res.json(db.getPublishRecords()));
 
-app.get('/api/publish/dashboard', (req, res) => {
-  const dateKey = req.query.dateKey as string;
-  const stats = db.getDashboardPublishStats(dateKey);
-  res.json(stats);
-});
-
-app.get('/api/publish/records', (req, res) => {
-  res.json(db.getPublishRecords());
-});
-
-// ==========================================
-// 5.5. Dedicated Twitter (X) Studio (Daily 15-20 Posts Engine)
-// ==========================================
-app.get('/api/twitter/tweets', (req, res) => {
-  const projects = db.getProjects();
-  const tweets: any[] = [];
-
-  for (const p of projects) {
-    const xVariants = (p.variants || []).filter(v => v.platform === 'x');
-    for (const v of xVariants) {
-      tweets.push({
-        id: v.id,
-        projectId: p.id,
-        projectTitle: p.title,
-        variantId: v.id,
-        format: v.format || 'short_post',
-        title: v.title || p.title,
-        content: v.content || '',
-        threadPosts: v.threadPosts || [],
-        tags: v.tags || [],
-        covers: v.covers || [],
-        status: v.status || 'draft',
-        plannedPublishDate: v.plannedPublishDate || '',
-        publishedAt: v.publishedAt || '',
-        createdAt: v.createdAt || p.createdAt,
-        updatedAt: v.updatedAt || p.updatedAt,
-        notes: v.notes || '',
-        isSyncedFromProject: Boolean(p.isLegacyDraft || (p.variants && p.variants.length > 1)),
-        masterDraftSnippet: p.masterDraft?.revisions?.[0]?.content?.slice(0, 200) || ''
-      });
-    }
-  }
-
+app.get('/api/twitter/tweets', (_req, res) => {
+  const tweets = db.getProjects().flatMap((p) =>
+    (p.variants || []).filter((v) => v.platform === 'x').map((v) => ({
+      id: v.id, projectId: p.id, projectTitle: p.title, variantId: v.id,
+      format: v.format || 'short_post', title: v.title || p.title, content: v.content || '',
+      threadPosts: v.threadPosts || [], tags: v.tags || [], covers: v.covers || [],
+      status: v.status || 'draft', plannedPublishDate: v.plannedPublishDate || '',
+      publishedAt: v.publishedAt || '', createdAt: v.createdAt || p.createdAt,
+      updatedAt: v.updatedAt || p.updatedAt, notes: v.notes || '',
+      isSyncedFromProject: Boolean(p.isLegacyDraft || (p.variants && p.variants.length > 1)),
+      masterDraftSnippet: p.masterDraft?.revisions?.[0]?.content?.slice(0, 200) || '',
+    }))
+  );
   tweets.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
   res.json(tweets);
 });
-
-app.post('/api/twitter/tweets', (req, res) => {
-  try {
-    const {
-      content,
-      format = 'short_post',
-      threadPosts,
-      tags = ['思考'],
-      status = 'draft',
-      plannedPublishDate,
-      quoteUrl
-    } = req.body;
-
-    if (!content || !content.trim()) {
-      return res.status(400).json({ error: '推文内容不能为空' });
-    }
-
-    const cleanContent = content.trim();
-    const cleanTitle = cleanContent.split('\n')[0].replace(/^[#\s]+/, '').slice(0, 30) || '推特内容';
-    const todayStr = db.getShanghaiDateKey();
-
-    const project = db.addProject({
-      title: `[X] ${cleanTitle}`,
-      masterContent: cleanContent
-    });
-
-    const variant = db.addVariant(project.id, {
-      platform: 'x',
-      format,
-      title: cleanTitle,
-      candidateTitles: [cleanTitle],
-      content: cleanContent,
-      threadPosts: threadPosts || (format === 'thread' ? cleanContent.split('\n\n').filter(Boolean) : undefined),
-      tags,
-      covers: [],
-      status: status === 'ready' ? 'ready' : (status === 'published' ? 'published' : 'draft'),
-      plannedPublishDate: plannedPublishDate || todayStr,
-      notes: quoteUrl ? `引用链接: ${quoteUrl}` : '推特工作台原生独立创作'
-    });
-
-    if (status === 'published') {
-      db.confirmPublish(project.id, variant.id);
-    }
-
-    res.json({ success: true, project, variant });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '创建推文失败' });
-  }
-});
-
+app.post('/api/twitter/tweets', route('创建推文失败', (req, res) => {
+  const { content, format = 'short_post', threadPosts, tags = ['思考'], status = 'draft', plannedPublishDate, quoteUrl } = req.body;
+  if (!content?.trim()) return res.status(400).json({ error: '推文内容不能为空' });
+  const cleanContent = content.trim();
+  const cleanTitle = cleanContent.split('\n')[0].replace(/^[#\s]+/, '').slice(0, 30) || '推特内容';
+  const project = db.addProject({ title: `[X] ${cleanTitle}`, masterContent: cleanContent });
+  const variant = db.addVariant(project.id, {
+    platform: 'x', format, title: cleanTitle, candidateTitles: [cleanTitle], content: cleanContent,
+    threadPosts: threadPosts || (format === 'thread' ? cleanContent.split('\n\n').filter(Boolean) : undefined),
+    tags, covers: [], status: status === 'ready' || status === 'published' ? status : 'draft',
+    plannedPublishDate: plannedPublishDate || db.getShanghaiDateKey(),
+    notes: quoteUrl ? `引用链接: ${quoteUrl}` : '推特工作台原生独立创作',
+  });
+  if (status === 'published') db.confirmPublish(project.id, variant.id);
+  res.json({ success: true, project, variant });
+}));
 app.patch('/api/twitter/tweets/:projectId/:variantId', (req, res) => {
   const { projectId, variantId } = req.params;
   const updated = db.updateVariant(projectId, variantId, req.body);
   if (!updated) return res.status(404).json({ error: '推文版本不存在' });
-  
-  if (req.body.content) {
-    db.updateProjectMasterDraft(projectId, req.body.content, 'user', '推特工作台编辑');
-  }
-
+  if (req.body.content) db.updateProjectMasterDraft(projectId, req.body.content, 'user', '推特工作台编辑');
   res.json(updated);
 });
+app.delete('/api/twitter/tweets/:projectId/:variantId', route('删除推文失败', (req, res) =>
+  db.deleteTwitterTweet(req.params.projectId, req.params.variantId)
+    ? res.json({ success: true, message: '推文已成功删除' })
+    : res.status(404).json({ error: '推文或项目不存在' })
+));
+app.post('/api/twitter/sync', route('同步失败', (req, res) => {
+  const { projectId, mode = 'raw', plannedPublishDate } = req.body;
+  if (!projectId) return res.status(400).json({ error: '缺少目标项目 ID' });
+  const project = db.getProject(projectId);
+  if (!project) return res.status(404).json({ error: '目标项目不存在' });
+  const rawMaster = project.masterDraft?.revisions?.[0]?.content || '';
+  if (!rawMaster.trim()) return res.status(400).json({ error: '目标项目母稿内容为空' });
 
-app.delete('/api/twitter/tweets/:projectId/:variantId', (req, res) => {
-  try {
-    const { projectId, variantId } = req.params;
-    const ok = db.deleteTwitterTweet(projectId, variantId);
-    if (!ok) {
-      return res.status(404).json({ error: '推文或项目不存在' });
-    }
-    res.json({ success: true, message: '推文已成功删除' });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '删除推文失败' });
+  let tweetContent = rawMaster;
+  let format: any = 'short_post';
+  let threadPosts: string[] | undefined;
+  if (mode === 'thread') {
+    format = 'thread';
+    const paragraphs = rawMaster.split('\n\n').map((p) => p.trim()).filter((p) => p && !p.startsWith('# '));
+    threadPosts = paragraphs.length >= 2
+      ? paragraphs.slice(0, 7).map((p, idx, arr) => `${idx + 1}/${arr.length} ${autoCleanCopywriting(p, { platform: 'x', mergeFragmentedLines: false }).cleaned.slice(0, 240)}`)
+      : [`1/3 ${project.title}，核心思考与关键逻辑复盘`, `2/3 ${autoCleanCopywriting(rawMaster, { platform: 'x', mergeFragmentedLines: true }).cleaned.slice(0, 240)}`, '3/3 大道至简，多做低成本创造，抓住AI时代红利'];
+    tweetContent = threadPosts[0];
+  } else if (mode === 'gemini_condense') {
+    const cleaned = autoCleanCopywriting(rawMaster.replace(/^#+\s+.*/gm, '').replace(/^[>*-]\s+/gm, ''), { platform: 'x', mergeFragmentedLines: true }).cleaned;
+    tweetContent = cleaned.length > 240 ? cleaned.slice(0, 236).replace(/[，,、\s]+$/, '') : cleaned;
+  } else {
+    tweetContent = autoCleanCopywriting(rawMaster, { platform: 'x', mergeFragmentedLines: false }).cleaned;
+    format = tweetContent.length > 280 ? 'long_article' : 'short_post';
   }
-});
-
-app.post('/api/twitter/sync', (req, res) => {
-  try {
-    const { projectId, mode = 'raw', plannedPublishDate } = req.body;
-    if (!projectId) return res.status(400).json({ error: '缺少目标项目 ID' });
-
-    const project = db.getProject(projectId);
-    if (!project) return res.status(404).json({ error: '目标项目不存在' });
-
-    const rawMaster = project.masterDraft?.revisions?.[0]?.content || '';
-    if (!rawMaster.trim()) {
-      return res.status(400).json({ error: '目标项目母稿内容为空' });
-    }
-
-    let tweetContent = rawMaster;
-    let format: any = 'short_post';
-    let threadPosts: string[] | undefined = undefined;
-
-    if (mode === 'thread') {
-      format = 'thread';
-      const paragraphs = rawMaster
-        .split('\n\n')
-        .map(p => p.trim())
-        .filter(p => p.length > 0 && !p.startsWith('# '));
-      
-      if (paragraphs.length >= 2) {
-        threadPosts = paragraphs.slice(0, 7).map((p, idx, arr) => {
-          const numPrefix = `${idx + 1}/${arr.length} `;
-          const body = p.slice(0, 240);
-          return numPrefix + body;
-        });
-        tweetContent = threadPosts[0];
-      } else {
-        threadPosts = [
-          `1/3 ${project.title}：核心思考与关键逻辑复盘。`,
-          `2/3 ${rawMaster.slice(0, 240)}`,
-          `3/3 总结：大道至简，多做低成本创造，抓住AI时代红利。`
-        ];
-        tweetContent = threadPosts[0];
-      }
-    } else if (mode === 'gemini_condense') {
-      format = 'short_post';
-      const cleaned = rawMaster
-        .replace(/^#+\s+.*/gm, '')
-        .replace(/^[>*-]\s+/gm, '')
-        .replace(/\n+/g, ' ')
-        .trim();
-      
-      tweetContent = cleaned.slice(0, 220);
-      if (tweetContent.length > 200) {
-        tweetContent = tweetContent.slice(0, 200) + '...';
-      }
-    } else {
-      format = rawMaster.length > 280 ? 'long_article' : 'short_post';
-    }
-
-    const todayStr = db.getShanghaiDateKey();
-    const title = `[同步] ${project.title.slice(0, 25)}`;
-
-    const newVariant = db.addVariant(projectId, {
-      platform: 'x',
-      format,
-      title,
-      candidateTitles: [title],
-      content: tweetContent,
-      threadPosts,
-      tags: ['思考', '母稿同步'],
-      covers: [],
-      status: 'draft',
-      plannedPublishDate: plannedPublishDate || todayStr,
-      notes: `从项目「${project.title}」通过「${mode === 'thread' ? 'Thread串拆解' : (mode === 'gemini_condense' ? 'Gemini网感提炼' : '原文同步')}」一键生成`
-    });
-
-    res.json({ success: true, project, variant: newVariant });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '同步失败' });
-  }
-});
-
+  const title = `[同步] ${project.title.slice(0, 25)}`;
+  const modeLabel = mode === 'thread' ? 'Thread串拆解' : mode === 'gemini_condense' ? 'Gemini网感提炼' : '原文同步';
+  const variant = db.addVariant(projectId, {
+    platform: 'x', format, title, candidateTitles: [title], content: tweetContent, threadPosts,
+    tags: ['思考', '母稿同步'], covers: [], status: 'draft',
+    plannedPublishDate: plannedPublishDate || db.getShanghaiDateKey(),
+    notes: `从项目「${project.title}」通过「${modeLabel}」一键生成`,
+  });
+  res.json({ success: true, project, variant });
+}));
 app.post('/api/twitter/publish', (req, res) => {
   const { projectId, variantId, externalUrl } = req.body;
-  if (!projectId || !variantId) {
-    return res.status(400).json({ error: '缺少 projectId 或 variantId' });
-  }
+  if (!projectId || !variantId) return res.status(400).json({ error: '缺少 projectId 或 variantId' });
   const result = db.confirmPublish(projectId, variantId, externalUrl);
-  if (!result) {
-    return res.status(404).json({ error: '项目或变体不存在' });
-  }
-  res.json({ success: true, record: result.record });
+  return result ? res.json({ success: true, record: result.record }) : res.status(404).json({ error: '项目或变体不存在' });
 });
-
-// ==========================================
-// 6. Leads & Commercial Records (PRD 5.5)
-// ==========================================
-app.get('/api/leads', (req, res) => {
-  res.json(db.getLeads());
-});
-
-app.post('/api/leads', (req, res) => {
-  const { type, title, amount, amountUnknown, status, platform, relatedProjectId, notes } = req.body;
-  const clientOrPlatform = req.body.clientOrPlatform || req.body.clientName || '';
-  if (!title || !clientOrPlatform) {
-    return res.status(400).json({ error: '标的名称与客户/平台不能为空' });
-  }
-  const lead = db.addLead({
-    type: type || 'commercial_order',
-    title,
-    clientOrPlatform,
-    amount: amount !== undefined ? amount : null,
-    amountUnknown: Boolean(amountUnknown),
-    status: status || 'inquiry',
-    platform,
-    relatedProjectId,
-    notes
+app.get('/api/twitter/sync-external/status', route('获取站外 X 同步状态失败', (_req, res) => {
+  res.json(getXSyncStatus());
+}));
+app.post('/api/twitter/sync-external/config', route('保存站外 X 同步配置失败', (req, res) => {
+  const { xHandle, preferredChannel, nightlyAutoEnabled, nightlyHour, nightlyMinute, feedWriteLikeMe } = req.body || {};
+  const channel = preferredChannel === 'maitian_chrome' ? 'maitian_chrome' : preferredChannel === 'grok_cli' ? 'grok_cli' : undefined;
+  const saved = saveXSyncState({
+    ...(xHandle !== undefined ? { xHandle: String(xHandle) } : {}),
+    ...(channel ? { preferredChannel: channel } : {}),
+    ...(nightlyAutoEnabled !== undefined ? { nightlyAutoEnabled: Boolean(nightlyAutoEnabled) } : {}),
+    ...(nightlyHour !== undefined ? { nightlyHour: Number(nightlyHour) } : {}),
+    ...(nightlyMinute !== undefined ? { nightlyMinute: Number(nightlyMinute) } : {}),
+    ...(feedWriteLikeMe !== undefined ? { feedWriteLikeMe: Boolean(feedWriteLikeMe) } : {}),
   });
-  res.json(lead);
-});
+  res.json({ success: true, ...getXSyncStatus(), ...saved });
+}));
+app.post('/api/twitter/sync-external/run', route('同步站外已发 X 推文失败', async (req, res) => {
+  const { xHandle, channel, days, feedWriteLikeMe, cdpPort } = req.body || {};
+  const resolvedChannel = channel === 'maitian_chrome' ? 'maitian_chrome' : channel === 'grok_cli' ? 'grok_cli' : undefined;
+  const result = await syncExternalXPosts({
+    xHandle: cleanStr(xHandle),
+    channel: resolvedChannel,
+    days: optNum(days),
+    feedWriteLikeMe: feedWriteLikeMe !== undefined ? Boolean(feedWriteLikeMe) : undefined,
+    cdpPort: optNum(cdpPort),
+  });
+  res.json(result);
+}));
 
-app.patch('/api/leads/:id', (req, res) => {
-  const updated = db.updateLead(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: '线索不存在' });
-  res.json(updated);
+// --- Leads, Benchmarks & Article Sources ---
+app.get('/api/leads', (_req, res) => res.json(db.getLeads()));
+app.post('/api/leads', (req, res) => {
+  const { type = 'commercial_order', title, amount, amountUnknown, status = 'inquiry', platform, relatedProjectId, notes } = req.body;
+  const clientOrPlatform = req.body.clientOrPlatform || req.body.clientName || '';
+  if (!title || !clientOrPlatform) return res.status(400).json({ error: '标的名称与客户/平台不能为空' });
+  res.json(db.addLead({ type, title, clientOrPlatform, amount: amount !== undefined ? amount : null, amountUnknown: Boolean(amountUnknown), status, platform, relatedProjectId, notes }));
 });
+app.patch('/api/leads/:id', (req, res) => sendOr404(res, db.updateLead(req.params.id, req.body), '线索不存在'));
 
-// ==========================================
-// 7. Benchmark Accounts & Follower Snapshots (PRD 7.6)
-// ==========================================
-app.get('/api/benchmarks', (req, res) => {
-  res.json(db.getBenchmarkAccounts());
-});
-
+app.get('/api/benchmarks', (_req, res) => res.json(db.getBenchmarkAccounts()));
 app.post('/api/benchmarks', (req, res) => {
   const { name, type = 'benchmark', platform = 'douyin', fansCount, medianEngagement, profileUrl, contentDirection, whyBenchmark } = req.body;
-  if (!name || !name.trim()) {
-    return res.status(400).json({ error: '账号名称不能为空' });
-  }
-
+  if (!name?.trim()) return res.status(400).json({ error: '账号名称不能为空' });
   const rawFans = fansCount !== undefined && fansCount !== null ? String(fansCount).trim() : '未知';
   const parsedFans = parseFansCount(rawFans);
-  const now = new Date().toISOString();
-
   const snapshot: any = {
-    id: 'snap_' + Date.now(),
-    fansCountRaw: rawFans,
-    fansCount: parsedFans.count,
-    precision: parsedFans.precision,
-    observedAt: now,
-    source: 'manual'
+    id: `snap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    fansCountRaw: rawFans, fansCount: parsedFans.count, precision: parsedFans.precision,
+    observedAt: new Date().toISOString(), source: 'manual',
   };
-
-  const newAccount: any = {
-    id: `bm-${Date.now()}`,
-    name: name.trim(),
-    type,
-    platform,
-    fansCount: rawFans,
+  const saved = db.saveBenchmarkAccount({
+    id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: name.trim(), type, platform, fansCount: rawFans,
     medianEngagement: medianEngagement !== undefined ? Number(medianEngagement) : 0,
-    worksCount: 0,
-    viralCount: 0,
-    lastSyncedAt: '刚刚添加',
-    profileUrl,
-    contentDirection,
-    whyBenchmark,
+    worksCount: 0, viralCount: 0, lastSyncedAt: '刚刚添加', profileUrl, contentDirection, whyBenchmark,
     earliestSampleDate: req.body.earliestSampleDate || req.body.earliestSampleTime,
-    sampleRange: req.body.sampleRange,
-    snapshots: [snapshot],
-    latestSnapshot: snapshot,
-    trendData: [],
-    works: []
-  };
-  const saved = db.saveBenchmarkAccount(newAccount);
+    sampleRange: req.body.sampleRange, snapshots: [snapshot], latestSnapshot: snapshot, trendData: [], works: [],
+  } as any);
   res.json({ success: true, account: saved });
 });
-
 app.post('/api/benchmarks/:id/snapshot', (req, res) => {
   const { fansCountRaw, fansCount, precision = 'approximate', source = 'manual', error } = req.body;
-  if (!fansCountRaw && fansCount === undefined) {
-    return res.status(400).json({ error: '快照数据不能为空' });
-  }
-  const updated = db.addFollowerSnapshot(req.params.id, {
-    fansCountRaw: fansCountRaw || `${fansCount}`,
-    fansCount: fansCount !== undefined ? fansCount : null,
-    precision,
-    source,
-    error
+  if (!fansCountRaw && fansCount === undefined) return res.status(400).json({ error: '快照数据不能为空' });
+  sendOr404(res, db.addFollowerSnapshot(req.params.id, {
+    fansCountRaw: fansCountRaw || `${fansCount}`, fansCount: fansCount !== undefined ? fansCount : null, precision, source, error,
+  }), '账号不存在');
+});
+app.post('/api/benchmarks/:id/works', route('录入/更新对标作品失败', (req, res) => {
+  const { workId, title, url, likes, favorites, comments, shares, views, publishTime } = req.body || {};
+  if (!cleanStr(title)) return res.status(400).json({ error: '作品标题不能为空' });
+  const result = upsertBenchmarkWork(req.params.id, {
+    workId: cleanStr(workId),
+    title: cleanStr(title)!,
+    url: cleanStr(url),
+    likes: Number(likes) || 0,
+    favorites: optNum(favorites),
+    comments: optNum(comments),
+    shares: optNum(shares),
+    views: optNum(views),
+    publishTime: cleanStr(publishTime),
   });
-  if (!updated) return res.status(404).json({ error: '账号不存在' });
-  res.json(updated);
-});
+  return result ? res.json({ success: true, ...result }) : res.status(404).json({ error: '对标账号不存在' });
+}));
+app.get('/api/radar/velocity', route('获取起量增速与爆发黑马雷达失败', (req, res) => {
+  const origin = req.query.origin === 'benchmark' || req.query.origin === 'self' ? req.query.origin : 'all';
+  res.json(getVelocityRadar({
+    windowHours: optNum(req.query.windowHours) ?? 168,
+    platform: cleanStr(req.query.platform) || 'all',
+    origin,
+    accountId: cleanStr(req.query.accountId),
+    minLikes: optNum(req.query.minLikes) ?? 0,
+    minBreakout: optNum(req.query.minBreakout) ?? 2.5,
+    limit: optNum(req.query.limit) ?? 30,
+  }));
+}));
+app.post('/api/radar/snapshots', route('写入作品指标快照失败', (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!items.length) return res.status(400).json({ error: 'items 快照数组不能为空' });
+  res.json({ success: true, ...recordWorkSnapshots(items) });
+}));
 
-// ==========================================
-// 8. Article Sources & Deconstruction (PRD 7.5 & 7.7)
-// ==========================================
-app.get('/api/sources', (req, res) => {
-  res.json(db.getSources());
-});
-
+const findSource = (id: string) => db.getSources().find((s) => s.id === id);
+app.get('/api/sources', (_req, res) => res.json(db.getSources()));
 app.post('/api/sources', (req, res) => {
-  const { url, canonicalId, author, publishTime, rawMarkdown, readabilityStatus, bookmarkReason, isBenchmarkArticle } = req.body;
-  if (!url && !canonicalId) {
-    return res.status(400).json({ error: 'url 或 canonicalId 不能为空' });
-  }
-  let status = readabilityStatus;
-  if (!rawMarkdown || !rawMarkdown.trim()) {
-    status = 'link_only';
-  } else if (!status) {
-    status = 'full';
-  }
-  const source = db.addSource({
-    url: url || '',
-    canonicalId: canonicalId || url,
-    author: author || '未知作者',
-    publishTime,
-    rawMarkdown: rawMarkdown || '',
-    readabilityStatus: status,
-    bookmarkReason,
-    isBenchmarkArticle: Boolean(isBenchmarkArticle)
-  });
-  res.json(source);
+  const { url, canonicalId, author = '未知作者', publishTime, rawMarkdown = '', readabilityStatus, bookmarkReason, isBenchmarkArticle } = req.body;
+  if (!url && !canonicalId) return res.status(400).json({ error: 'url 或 canonicalId 不能为空' });
+  const status = !rawMarkdown?.trim() ? 'link_only' : readabilityStatus || 'full';
+  res.json(db.addSource({ url: url || '', canonicalId: canonicalId || url, author, publishTime, rawMarkdown, readabilityStatus: status, bookmarkReason, isBenchmarkArticle: Boolean(isBenchmarkArticle) }));
 });
-
 app.post('/api/sources/:id/deconstruct', (req, res) => {
-  const sources = db.getSources();
-  const source = sources.find(s => s.id === req.params.id);
+  const source = findSource(req.params.id);
   if (!source) return res.status(404).json({ error: '文章来源不存在' });
-
-  // Empty unread source cannot become completed placeholder analysis (PRD 7.5 & 7.7)
-  if (!source.rawMarkdown || !source.rawMarkdown.trim() || source.readabilityStatus === 'link_only') {
+  if (!source.rawMarkdown?.trim() || source.readabilityStatus === 'link_only') {
     return res.status(400).json({ error: '来源文章尚未抓取全文（当前仅为链接），无法生成拆解报告，请先录入全文内容' });
   }
-
-  const { audience, topicHook, structure, evidence, rhythm, visuals, ending, actionablePoints, candidateTopicId } = req.body;
-  if (!audience && !topicHook && !structure && !evidence && (!actionablePoints || actionablePoints.length === 0)) {
-    return res.status(400).json({ error: '拆解报告内容不能为空' });
-  }
-
-  const decon = db.addDeconstruction(req.params.id, {
-    audience: audience || '',
-    topicHook: topicHook || '',
-    structure: structure || '',
-    evidence: evidence || '',
-    rhythm: rhythm || '',
-    visuals: visuals || '',
-    ending: ending || '',
-    actionablePoints: actionablePoints || [],
-    candidateTopicId
-  });
-  if (!decon) return res.status(404).json({ error: '文章来源不存在' });
-  res.json(decon);
+  const { audience = '', topicHook = '', structure = '', evidence = '', rhythm = '', visuals = '', ending = '', actionablePoints = [], candidateTopicId } = req.body;
+  if (!audience && !topicHook && !structure && !evidence && actionablePoints.length === 0) return res.status(400).json({ error: '拆解报告内容不能为空' });
+  sendOr404(res, db.addDeconstruction(req.params.id, { audience, topicHook, structure, evidence, rhythm, visuals, ending, actionablePoints, candidateTopicId }), '文章来源不存在');
 });
-
 app.post('/api/sources/:id/convert-to-topic', (req, res) => {
-  const sources = db.getSources();
-  const source = sources.find(s => s.id === req.params.id);
+  const source = findSource(req.params.id);
   if (!source) return res.status(404).json({ error: '文章来源不存在' });
-
   const { title, angleHook, deconstructionId } = req.body;
-  const decon = deconstructionId
-    ? source.deconstructions.find(d => d.id === deconstructionId)
-    : source.deconstructions[0];
-
-  const topic = db.addTopic({
-    title: title || `对标拆解转化：${source.canonicalId || source.url}`,
-    sourceHot: `文章对标来源: ${source.author}`,
-    platform: 'custom',
-    category: '对标拆解转化',
-    angleHook: angleHook || (decon?.topicHook || ''),
-    targetAudience: decon?.audience || '',
-    estimatedViralScore: 0,
-    status: 'to_do',
-    sourceId: source.id,
-    deconstructionId: decon?.id
-  });
-  res.json(topic);
+  const decon = deconstructionId ? source.deconstructions.find((d) => d.id === deconstructionId) : source.deconstructions[0];
+  res.json(db.addTopic({
+    title: title || `对标拆解转化：${source.canonicalId || source.url}`, sourceHot: `文章对标来源: ${source.author}`,
+    platform: 'custom', category: '对标拆解转化', angleHook: angleHook || decon?.topicHook || '',
+    targetAudience: decon?.audience || '', estimatedViralScore: null, status: 'to_do',
+    sourceId: source.id, sourceVersionId: source.currentVersionId, deconstructionId: decon?.id || deconstructionId,
+  }));
 });
-
 app.post('/api/sources/:id/handoff', (req, res) => {
-  const sources = db.getSources();
-  const source = sources.find(s => s.id === req.params.id);
+  const source = findSource(req.params.id);
   if (!source) return res.status(404).json({ error: '文章来源不存在' });
-
-  const taskId = 'task_decon_' + Math.random().toString(36).substring(2, 10);
+  const taskId = `task_decon_${Math.random().toString(36).substring(2, 10)}`;
   const handoffDir = path.resolve(db.getDataDir(), 'handoff', 'sources', source.id, taskId);
-  if (!fs.existsSync(handoffDir)) fs.mkdirSync(handoffDir, { recursive: true });
-
-  const taskMeta = {
-    schemaVersion: '1.2',
-    sourceId: source.id,
-    taskId,
-    taskType: 'source_deconstruction',
-    executionParty: 'gemini',
-    sourceUrl: source.url,
-    canonicalId: source.canonicalId,
-    createdAt: new Date().toISOString()
-  };
-
+  fs.mkdirSync(handoffDir, { recursive: true });
+  const taskMeta = { schemaVersion: '1.2', sourceId: source.id, taskId, taskType: 'source_deconstruction', executionParty: 'gemini', sourceUrl: source.url, canonicalId: source.canonicalId, createdAt: new Date().toISOString() };
   fs.writeFileSync(path.join(handoffDir, 'task.json'), JSON.stringify(taskMeta, null, 2), 'utf-8');
   fs.writeFileSync(path.join(handoffDir, 'source.md'), `# ${source.canonicalId || source.url}\n\n作者: ${source.author}\n链接: ${source.url}\n\n${source.rawMarkdown}\n`, 'utf-8');
-  fs.writeFileSync(path.join(handoffDir, 'instructions.md'), `# 拆解指令\n\n请针对本文提取结构化拆解：\n1. 目标受众\n2. 开头钩子\n3. 结构拆解\n4. 论据证据 (必须引用原文句子)\n5. 行文节奏\n6. 视觉建议\n7. 结尾留钩子\n8. 实操要点 (列表)\n`, 'utf-8');
-
+  fs.writeFileSync(path.join(handoffDir, 'instructions.md'), '# 拆解指令\n\n请针对本文提取结构化拆解：\n1. 目标受众\n2. 开头钩子\n3. 结构拆解\n4. 论据证据 (必须引用原文句子)\n5. 行文节奏\n6. 视觉建议\n7. 结尾留钩子\n8. 实操要点 (列表)\n', 'utf-8');
   res.json({ success: true, taskId, taskDir: handoffDir, taskMeta });
 });
 
-// ==========================================
-// 9. Skills Registry (PRD 9.0)
-// ==========================================
-app.get('/api/skills', (req, res) => {
-  res.json(db.getSkills());
-});
-
-// ==========================================
-// 10. Backup & Restore (PRD 10.2 & UC-24)
-// ==========================================
-app.post('/api/backup', (req, res) => {
-  try {
-    const result = db.createBackup();
-    res.json({ success: true, ...result });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/restore', (req, res) => {
-  try {
-    const timestamp = req.body.timestamp || req.body.backupTimestamp;
-    if (!timestamp) return res.status(400).json({ error: 'timestamp 不能为空' });
-    const result = db.restoreBackup(timestamp);
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ==========================================
-// 11. TikHub Trends & Search (No fake mock when unconfigured!)
-// ==========================================
-app.get('/api/trends', async (req, res) => {
-  try {
-    const platform = (req.query.platform as any) || 'douyin';
-    const query = req.query.q as string;
-    const result = await fetchTikHubTrends(platform, query);
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '获取热搜失败' });
-  }
-});
-
-// ==========================================
-// 12. Topics CRUD & Outline Generation
-// ==========================================
+// --- Skills, Backup/Restore, Trends, Topics & Persona ---
+app.get('/api/skills', (_req, res) => res.json(db.getSkills()));
+app.post('/api/backup', route('备份失败', (_req, res) => res.json({ success: true, ...db.createBackup() })));
+app.post('/api/restore', route('恢复失败', (req, res) => {
+  const timestamp = req.body.timestamp || req.body.backupTimestamp;
+  if (!timestamp) return res.status(400).json({ error: 'timestamp 不能为空' });
+  res.json(db.restoreBackup(timestamp));
+}));
+app.get('/api/trends', route('获取热搜失败', async (req, res) => res.json(await fetchTikHubTrends((req.query.platform as any) || 'douyin', req.query.q as string))));
 app.get('/api/topics', (req, res) => {
   const status = req.query.status as string;
-  let list = db.getTopics();
-  if (status && status !== 'all') {
-    list = list.filter(t => t.status === status);
-  }
-  res.json(list);
+  const list = db.getTopics();
+  res.json(status && status !== 'all' ? list.filter((t) => t.status === status) : list);
 });
-
 app.post('/api/topics', (req, res) => {
-  const { title, sourceHot, platform = 'custom', category = '自定义', angleHook = '', targetAudience = '' } = req.body;
-  if (!title) {
-    return res.status(400).json({ error: '标题不能为空' });
-  }
-  const created = db.addTopic({
-    title,
-    sourceHot: sourceHot || '原创灵感',
-    platform,
-    category,
-    angleHook,
-    targetAudience,
-    estimatedViralScore: 90,
-    status: 'to_do'
-  });
-  res.json(created);
+  const { title, sourceHot = '原创灵感', platform = 'custom', category = '自定义', angleHook = '', targetAudience = '' } = req.body;
+  if (!title) return res.status(400).json({ error: '标题不能为空' });
+  res.json(db.addTopic({ title, sourceHot, platform, category, angleHook, targetAudience, estimatedViralScore: 90, status: 'to_do' }));
 });
+app.patch('/api/topics/:id', (req, res) => sendOr404(res, db.updateTopic(req.params.id, req.body), '选题不存在'));
+app.delete('/api/topics/:id', (req, res) => res.json({ success: db.deleteTopic(req.params.id) }));
+app.post('/api/topics/:id/generate-outlines', route('生成思路大纲失败', async (req, res) => {
+  const topic = db.getTopics().find((t) => t.id === req.params.id);
+  if (!topic) return res.status(404).json({ error: '选题不存在' });
+  const outlines = await generateOutlinesForTopic(topic.title, topic.angleHook, db.getSettings().niche, db.getPersona());
+  res.json({ success: true, outlines, topic: db.updateTopic(topic.id, { outlines, status: topic.status === 'pending' ? 'to_do' : topic.status }) });
+}));
+app.get('/api/persona', (_req, res) => res.json(db.getPersona()));
+app.post('/api/persona', (req, res) => res.json(db.updatePersona(req.body)));
 
-app.patch('/api/topics/:id', (req, res) => {
-  const updated = db.updateTopic(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: '选题不存在' });
-  res.json(updated);
-});
-
-app.delete('/api/topics/:id', (req, res) => {
-  const ok = db.deleteTopic(req.params.id);
-  res.json({ success: ok });
-});
-
-app.post('/api/topics/:id/generate-outlines', async (req, res) => {
-  try {
-    const topic = db.getTopics().find(t => t.id === req.params.id);
-    if (!topic) return res.status(404).json({ error: '选题不存在' });
-    const settings = db.getSettings();
-    const persona = db.getPersona();
-    const outlines = await generateOutlinesForTopic(topic.title, topic.angleHook, settings.niche, persona);
-    const updated = db.updateTopic(topic.id, {
-      outlines,
-      status: topic.status === 'pending' ? 'to_do' : topic.status
-    });
-    res.json({ success: true, outlines, topic: updated });
-  } catch (err: any) {
-    console.error('Failed to generate outlines:', err);
-    res.status(500).json({ error: err.message || '生成思路大纲失败' });
-  }
-});
-
-// ==========================================
-// 13. Persona & Historical Tone
-// ==========================================
-app.get('/api/persona', (req, res) => {
-  res.json(db.getPersona());
-});
-
-app.post('/api/persona', (req, res) => {
-  const updated = db.updatePersona(req.body);
-  res.json(updated);
-});
-
-// ==========================================
-// 14. Posts & Less-AI-Tone
-// ==========================================
+// --- Posts, Copywriting Guard, Matrix & KPI ---
 app.get('/api/posts', (req, res) => {
   const dateKey = req.query.dateKey as string;
-  let posts = db.getPosts();
-  if (dateKey) posts = posts.filter(p => p.dateKey === dateKey);
-  res.json(posts);
+  const posts = db.getPosts();
+  res.json(dateKey ? posts.filter((p) => p.dateKey === dateKey) : posts);
 });
+app.post('/api/posts/less-ai-tone', route('去 AI 味改写失败', async (req, res) => {
+  const { content } = req.body;
+  if (!content?.trim()) return res.status(400).json({ error: '文案内容不能为空' });
+  const { polished, report } = await cleanWithLessAiTone(content, db.getPersona());
+  res.json({ success: true, polished, report });
+}));
+app.get('/api/skill/less-ai-tone', (_req, res) => res.json({
+  installed: true, name: 'humanizer-zh + zhuque-detector', displayName: '专属铁律·去AI味与朱雀防降权',
+  corpusSize: '283万字 + 朱雀特征库', rulesCount: 14, hasDocumentation: Boolean(getSkillDocument()),
+  ...getCopywritingRuleSummary(),
+}));
+app.post('/api/copywriting/check', route('文案合规与朱雀检测失败', async (req, res) => {
+  const { content = '', platform = 'x', format = 'short_post', checkOnline = false } = req.body || {};
+  res.json({ success: true, report: await checkCopywriting(content, { platform, format, checkOnline }) });
+}));
+app.post('/api/copywriting/clean', route('文案铁律净化失败', async (req, res) => {
+  const { content, platform = 'x', format = 'short_post', mergeFragmentedLines = true, wocaoLead = false } = req.body || {};
+  if (!content || !String(content).trim()) return res.status(400).json({ error: '待净化文案不能为空' });
+  const { cleaned, fixedItems } = autoCleanCopywriting(String(content), { platform, mergeFragmentedLines, wocaoLead });
+  res.json({ success: true, cleaned, fixedItems, report: await checkCopywriting(cleaned, { platform, format }) });
+}));
+app.post('/api/posts/polish', route('润色失败', async (req, res) => {
+  const { content, instruction } = req.body;
+  if (!content || !instruction) return res.status(400).json({ error: '文案与指令不能为空' });
+  res.json({ success: true, polished: await polishPostContent(content, instruction, db.getPersona()) });
+}));
+app.patch('/api/posts/:id', (req, res) => sendOr404(res, db.updatePost(req.params.id, req.body), '帖子不存在'));
+app.delete('/api/posts/:id', (req, res) => res.json({ success: db.deletePost(req.params.id) }));
+app.post('/api/matrix/generate', route('矩阵物料生成失败', async (req, res) => {
+  const { sourceTitle, sourceContent, postId } = req.body;
+  if (!sourceContent?.trim()) return res.status(400).json({ error: '母本文案内容不能为空' });
+  const pack = await generateMatrixPack(sourceTitle || '未命名选题', sourceContent, db.getPersona());
+  if (postId) { pack.postId = postId; db.saveMatrixPack(pack); }
+  res.json({ success: true, pack });
+}));
+app.get('/api/matrix', (_req, res) => res.json(db.getMatrixPacks()));
+app.get('/api/matrix/:id', (req, res) => sendOr404(res, db.getMatrixPack(req.params.id), '物料包不存在'));
+app.get('/api/kpi', (_req, res) => res.json({ today: db.getDashboardPublishStats() }));
 
-app.post('/api/posts/less-ai-tone', async (req, res) => {
-  try {
-    const { content } = req.body;
-    if (!content || !content.trim()) return res.status(400).json({ error: '文案内容不能为空' });
-    const persona = db.getPersona();
-    const result = await cleanWithLessAiTone(content, persona);
-    res.json({ success: true, polished: result.polished, report: result.report });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '去 AI 味改写失败' });
-  }
-});
-
-app.get('/api/skill/less-ai-tone', (req, res) => {
-  const doc = getSkillDocument();
-  res.json({
-    installed: true,
-    name: 'lieflat-less-ai-tone',
-    displayName: '躺平·去AI味',
-    corpusSize: '283万字',
-    rulesCount: 11,
-    hasDocumentation: Boolean(doc)
-  });
-});
-
-app.post('/api/posts/polish', async (req, res) => {
-  try {
-    const { content, instruction } = req.body;
-    if (!content || !instruction) return res.status(400).json({ error: '文案与指令不能为空' });
-    const persona = db.getPersona();
-    const polished = await polishPostContent(content, instruction, persona);
-    res.json({ success: true, polished });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '润色失败' });
-  }
-});
-
-app.patch('/api/posts/:id', (req, res) => {
-  const updated = db.updatePost(req.params.id, req.body);
-  if (!updated) return res.status(404).json({ error: '帖子不存在' });
-  res.json(updated);
-});
-
-app.delete('/api/posts/:id', (req, res) => {
-  const ok = db.deletePost(req.params.id);
-  res.json({ success: ok });
-});
-
-// Matrix Packs
-app.post('/api/matrix/generate', async (req, res) => {
-  try {
-    const { sourceTitle, sourceContent, postId } = req.body;
-    if (!sourceContent || !sourceContent.trim()) return res.status(400).json({ error: '母本文案内容不能为空' });
-    const title = sourceTitle || '未命名选题';
-    const persona = db.getPersona();
-    const pack = await generateMatrixPack(title, sourceContent, persona);
-    if (postId) {
-      pack.postId = postId;
-      db.saveMatrixPack(pack);
-    }
-    res.json({ success: true, pack });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '矩阵物料生成失败' });
-  }
-});
-
-app.get('/api/matrix', (req, res) => {
-  res.json(db.getMatrixPacks());
-});
-
-app.get('/api/matrix/:id', (req, res) => {
-  const pack = db.getMatrixPack(req.params.id);
-  if (!pack) return res.status(404).json({ error: '物料包不存在' });
-  res.json(pack);
-});
-
-// KPI Stats
-app.get('/api/kpi', (req, res) => {
-  const stats = db.getDashboardPublishStats();
-  res.json({ today: stats });
-});
-
-// Markdown Knowledge Export (PRD 10.2 & UC-40)
+// --- Exports, Media Synthesis & Scheduler ---
 app.get('/api/export/markdown', (req, res) => {
   const { projectId, variantId } = req.query;
-  if (!projectId || typeof projectId !== 'string') {
-    return res.status(400).json({ error: 'projectId 不能为空' });
-  }
+  if (!projectId || typeof projectId !== 'string') return res.status(400).json({ error: 'projectId 不能为空' });
   const proj = db.getProject(projectId);
-  if (!proj) {
-    return res.status(404).json({ error: '项目不存在' });
+  if (!proj) return res.status(404).json({ error: '项目不存在' });
+  const { curRevNum, currentBody, sourceUrls, sourceIds } = getCurrentRevision(proj);
+  const v = typeof variantId === 'string' ? proj.variants?.find((item) => item.id === variantId) : undefined;
+  sendMarkdown(res, `project-${proj.id}.md`, [
+    '---', `projectId: "${proj.id}"`, `title: "${proj.title.replace(/"/g, '\\"')}"`, `rev: ${curRevNum}`,
+    `publicationState: "${proj.status}"`, `sourceIds: ${JSON.stringify(sourceIds)}`, `sourceUrls: ${JSON.stringify(sourceUrls)}`,
+    ...(v ? [`variantId: "${v.id}"`, `platform: "${v.platform}"`, `format: "${v.format}"`, `variantStatus: "${v.status}"`] : []),
+    `createdAt: "${proj.createdAt}"`, `updatedAt: "${proj.updatedAt}"`, '---', '', `# ${proj.title}`, '', currentBody,
+  ]);
+});
+app.get('/api/export/today', route('今日导出生成失败', (req, res) => {
+  const todayStr = (req.query.date as string) || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const projects = db.getProjects().filter((p) => p.createdAt?.startsWith(todayStr) || p.updatedAt?.startsWith(todayStr));
+  const publishRecords = db.getPublishRecords().filter((r) => r.publishedAt?.startsWith(todayStr));
+  const kpi = db.getDashboardPublishStats(todayStr);
+  if (req.query.format === 'json' || req.headers.accept?.includes('application/json')) {
+    return res.json({ date: todayStr, kpi, projectsCount: projects.length, projects, publishRecords });
   }
-  const curRevNum = proj.masterDraft?.currentRev || 1;
-  const curRev = proj.masterDraft?.revisions?.find(r => r.rev === curRevNum) || proj.masterDraft?.revisions?.[proj.masterDraft.revisions.length - 1];
-  const currentBody = curRev?.content || '';
-  const sourceUrls = proj.sources?.map(s => s.url).filter(Boolean) || [];
-  const sourceIds = proj.sources?.map(s => s.id).filter(Boolean) || [];
-
-  const frontmatterLines = [
-    '---',
-    `projectId: "${proj.id}"`,
-    `title: "${proj.title.replace(/"/g, '\\"')}"`,
-    `rev: ${curRevNum}`,
-    `publicationState: "${proj.status}"`,
-    `sourceIds: ${JSON.stringify(sourceIds)}`,
-    `sourceUrls: ${JSON.stringify(sourceUrls)}`
+  const mdLines: string[] = [
+    '---', `exportDate: "${todayStr}"`, `projectsCount: ${projects.length}`, `publishedToday: ${kpi.publishedToday}`, '---', '',
+    `# 今日发布与内容物料导出 (${todayStr})`, '', '## 1. 统计概览',
+    `- 今日真实发布数: ${kpi.publishedToday}`, `- 待发变体数: ${kpi.pipeline?.readyToPublish || 0}`,
+    `- 待做选题数: ${kpi.pipeline?.toDoTopics || 0}`, '', '## 2. 项目与变体清单', '',
   ];
-
-  if (variantId && typeof variantId === 'string') {
-    const v = proj.variants?.find(item => item.id === variantId);
-    if (v) {
-      frontmatterLines.push(`variantId: "${v.id}"`);
-      frontmatterLines.push(`platform: "${v.platform}"`);
-      frontmatterLines.push(`format: "${v.format}"`);
-      frontmatterLines.push(`variantStatus: "${v.status}"`);
-    }
-  }
-
-  frontmatterLines.push(`createdAt: "${proj.createdAt}"`);
-  frontmatterLines.push(`updatedAt: "${proj.updatedAt}"`);
-  frontmatterLines.push('---');
-  frontmatterLines.push('');
-  frontmatterLines.push(`# ${proj.title}`);
-  frontmatterLines.push('');
-  frontmatterLines.push(currentBody);
-
-  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="project-${proj.id}.md"`);
-  res.send(frontmatterLines.join('\n'));
-});
-
-// Today Package & Artifacts Export (PRD 10.2 & Codex Round 3 check 6 & Round 5 Asia/Shanghai timezone)
-app.get('/api/export/today', (req, res) => {
-  try {
-    const todayStr = (req.query.date as string) || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
-    const projects = db.getProjects().filter(p => p.createdAt?.startsWith(todayStr) || p.updatedAt?.startsWith(todayStr));
-    const records = db.getPublishRecords().filter(r => r.publishedAt?.startsWith(todayStr));
-    const kpi = db.getDashboardPublishStats(todayStr);
-
-    if (req.query.format === 'json' || req.headers.accept?.includes('application/json')) {
-      return res.json({
-        date: todayStr,
-        kpi,
-        projectsCount: projects.length,
-        projects,
-        publishRecords: records
-      });
-    }
-
-    // Default: ordered Markdown bundle with YAML frontmatter
-    const mdLines: string[] = [
-      '---',
-      `exportDate: "${todayStr}"`,
-      `projectsCount: ${projects.length}`,
-      `publishedToday: ${kpi.publishedToday}`,
-      '---',
-      '',
-      `# 今日发布与内容物料导出 (${todayStr})`,
-      '',
-      `## 1. 统计概览`,
-      `- 今日真实发布数: ${kpi.publishedToday}`,
-      `- 待发变体数: ${kpi.pipeline?.readyToPublish || 0}`,
-      `- 待做选题数: ${kpi.pipeline?.toDoTopics || 0}`,
-      '',
-      `## 2. 项目与变体清单`,
-      ''
-    ];
-
-    if (projects.length === 0) {
-      mdLines.push('*今日暂无新建或更新的项目*');
-    } else {
-      projects.forEach((proj, idx) => {
-        const curRevNum = proj.masterDraft?.currentRev || 1;
-        const curRev = proj.masterDraft?.revisions?.find(r => r.rev === curRevNum) || proj.masterDraft?.revisions?.[proj.masterDraft.revisions.length - 1];
-        const currentBody = curRev?.content || '';
-        const sourceUrls = proj.sources?.map(s => s.url).filter(Boolean) || [];
-        const sourceIds = proj.sources?.map(s => s.id).filter(Boolean) || [];
-
-        mdLines.push(`### ${idx + 1}. [${proj.id}] ${proj.title}`);
-        mdLines.push(`- 项目ID: \`${proj.id}\``);
-        mdLines.push(`- 当前审批修订: Rev ${curRevNum} (作者: ${curRev?.author || 'user'})`);
-        mdLines.push(`- 事实源URLs: ${sourceUrls.length > 0 ? sourceUrls.join(', ') : '本地原创录入'}`);
-        mdLines.push(`- 事实源IDs: ${sourceIds.length > 0 ? sourceIds.join(', ') : '无'}`);
-        mdLines.push(`- 项目发布状态: \`${proj.status}\` (单向导出，保持未发布状态不变)`);
-        if (currentBody) {
-          mdLines.push(`\n**当前审批正文 (Rev ${curRevNum}):**\n\n${currentBody}\n`);
+  if (projects.length === 0) {
+    mdLines.push('*今日暂无新建或更新的项目*');
+  } else {
+    projects.forEach((proj, idx) => {
+      const { curRevNum, curRev, currentBody, sourceUrls, sourceIds } = getCurrentRevision(proj);
+      mdLines.push(
+        `### ${idx + 1}. [${proj.id}] ${proj.title}`, `- 项目ID: \`${proj.id}\``,
+        `- 当前审批修订: Rev ${curRevNum} (作者: ${curRev?.author || 'user'})`,
+        `- 事实源URLs: ${sourceUrls.length > 0 ? sourceUrls.join(', ') : '本地原创录入'}`,
+        `- 事实源IDs: ${sourceIds.length > 0 ? sourceIds.join(', ') : '无'}`,
+        `- 项目发布状态: \`${proj.status}\` (单向导出，保持未发布状态不变)`
+      );
+      if (currentBody) mdLines.push(`\n**当前审批正文 (Rev ${curRevNum}):**\n\n${currentBody}\n`);
+      if (proj.variants?.length) {
+        mdLines.push(`**平台变体 (${proj.variants.length}个):**\n`);
+        for (const v of proj.variants) {
+          mdLines.push(`#### [${v.platform.toUpperCase()} - ${v.format}] ${v.title}`, `- 变体ID: \`${v.id}\` | 所属项目ID: \`${proj.id}\` | 状态: \`${v.status}\``);
+          if (v.content) mdLines.push(`\n${v.content}\n`);
         }
-        if (proj.variants && proj.variants.length > 0) {
-          mdLines.push(`**平台变体 (${proj.variants.length}个):**\n`);
-          proj.variants.forEach(v => {
-            mdLines.push(`#### [${v.platform.toUpperCase()} - ${v.format}] ${v.title}`);
-            mdLines.push(`- 变体ID: \`${v.id}\` | 所属项目ID: \`${proj.id}\` | 状态: \`${v.status}\``);
-            if (v.content) {
-              mdLines.push(`\n${v.content}\n`);
-            }
-          });
-        }
-        mdLines.push('---');
-      });
-    }
-
-    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="today-export-${todayStr}.md"`);
-    res.send(mdLines.join('\n'));
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '今日导出生成失败' });
+      }
+      mdLines.push('---');
+    });
   }
-});
+  sendMarkdown(res, `today-export-${todayStr}.md`, mdLines);
+}));
 
-// ==========================================
-// 15. Media, Video & Ordered Image Combo (PRD 4.6 & UC-12, UC-13)
-// ==========================================
-app.get('/api/media/ffmpeg-status', (req, res) => {
-  res.json(checkFfmpegAvailability());
-});
+app.get('/api/media/ffmpeg-status', (_req, res) => res.json(checkFfmpegAvailability()));
+app.post('/api/media/image-combo', route('图片组合合成异常', async (req, res) => {
+  const result = await composeImagesToVideo(req.body);
+  res.status(result.success ? 200 : result.missingDependency ? 503 : 400).json(result);
+}, { success: false }));
+app.post('/api/media/tts', route('Gemini 语音合成异常', async (req, res) => {
+  const { text, voice = 'Puck', style, model } = req.body || {};
+  const result = await synthesizeGeminiSpeech({ text, voice, style, model });
+  res.status(result.success ? 200 : 400).json(result);
+}, { success: false }));
 
-app.post('/api/media/image-combo', async (req, res) => {
-  try {
-    const { imagePaths, durationPerImage, musicPath, outputFileName } = req.body;
-    const result = await composeImagesToVideo({ imagePaths, durationPerImage, musicPath, outputFileName });
-    if (!result.success) {
-      return res.status(result.missingDependency ? 503 : 400).json(result);
-    }
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || '图片组合合成异常' });
-  }
-});
-
-// ==========================================
-// 16. TikHub Scheduler & Catch-up (PRD 7.4 & UC-21)
-// ==========================================
-app.get('/api/scheduler/status', (req, res) => {
-  res.json({
-    ...getSchedulerState(),
-    traces: getSearchTraces()
-  });
-});
-
-app.post('/api/scheduler/run-now', async (req, res) => {
-  try {
-    const force = Boolean(req.body?.force);
-    const result = await runDailyScheduledSearch(force);
-    res.json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || '调度任务手动触发失败' });
-  }
-});
-
+app.get('/api/scheduler/status', (_req, res) => res.json({ ...getSchedulerState(), traces: getSearchTraces() }));
+app.post('/api/scheduler/run-now', route('调度任务手动触发失败', async (req, res) => res.json(await runDailyScheduledSearch(Boolean(req.body?.force)))));
 app.post('/api/scheduler/config', (req, res) => {
-  const current = getSchedulerState();
+  const cur = getSchedulerState();
+  const rawMax = req.body.maxDailyRequests ?? req.body.maxRequests;
   const updated = {
-    ...current,
-    enabled: req.body.enabled !== undefined ? Boolean(req.body.enabled) : current.enabled,
-    scheduledHour: req.body.scheduledHour !== undefined ? Number(req.body.scheduledHour) : current.scheduledHour,
-    scheduledMinute: req.body.scheduledMinute !== undefined ? Number(req.body.scheduledMinute) : current.scheduledMinute,
-    keywords: req.body.keywords !== undefined ? (Array.isArray(req.body.keywords) ? req.body.keywords : [String(req.body.keywords)]) : current.keywords,
-    platforms: req.body.platforms !== undefined ? req.body.platforms : current.platforms,
-    missedRunPolicy: req.body.missedRunPolicy !== undefined ? req.body.missedRunPolicy : current.missedRunPolicy
+    ...cur,
+    enabled: req.body.enabled !== undefined ? Boolean(req.body.enabled) : cur.enabled,
+    scheduledHour: req.body.scheduledHour !== undefined ? Number(req.body.scheduledHour) : cur.scheduledHour,
+    scheduledMinute: req.body.scheduledMinute !== undefined ? Number(req.body.scheduledMinute) : cur.scheduledMinute,
+    keywords: req.body.keywords !== undefined ? (Array.isArray(req.body.keywords) ? req.body.keywords : [String(req.body.keywords)]) : cur.keywords,
+    platforms: req.body.platforms !== undefined ? req.body.platforms : cur.platforms,
+    missedRunPolicy: req.body.missedRunPolicy !== undefined ? req.body.missedRunPolicy : cur.missedRunPolicy,
+    maxDailyRequests: rawMax !== undefined ? Math.max(1, Math.min(200, Number(rawMax) || 20)) : cur.maxDailyRequests,
   };
   saveSchedulerState(updated);
   res.json(updated);
 });
 
-// Auto import pending incoming READY packages (PRD 5 & UC-31, UC-32)
-function autoImportPendingIncoming() {
-  try {
-    const pending = handoffService.scanPendingIncoming();
-    for (const importId of pending) {
-      try {
-        handoffService.importIncoming(importId);
-      } catch (e) {
-        // Log silently
-      }
+// --- Maitian Multi-Platform Publisher & Analytics ---
+app.get('/api/maitian/status', route('获取麦田运行状态失败', async (req, res) => {
+  res.json({ ...(await getMaitianRuntimeStatus(optNum(req.query.cdpPort))), platforms: CREATOR_PLATFORMS });
+}));
+app.post('/api/maitian/chrome/launch', route('启动麦田专用 Chrome 失败', async (req, res) => {
+  const { cdpPort, openLoginTabs = false, urls } = req.body || {};
+  res.json(await launchMaitianChrome({ cdpPort: optNum(cdpPort), openLoginTabs: Boolean(openLoginTabs), urls: Array.isArray(urls) ? urls : undefined }));
+}));
+app.get('/api/maitian/chrome/logins', route('检测创作者平台登录态失败', async (req, res) => {
+  res.json(await checkCreatorLoginStates(optNum(req.query.cdpPort)));
+}));
+app.get('/api/maitian/pac', (_req, res) => {
+  res.setHeader('Content-Type', 'application/x-ns-proxy-autoconfig; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(buildMaitianPacScript());
+});
+app.get('/api/maitian/proxy-config', route('读取麦田代理分流配置失败', (_req, res) => {
+  res.json({ config: getMaitianProxyConfig() });
+}));
+app.post('/api/maitian/proxy-config', route('保存麦田代理分流配置失败', async (req, res) => {
+  const { mode, domesticProxy, restart = false, cdpPort } = req.body || {};
+  const config = saveMaitianProxyConfig({ mode, domesticProxy });
+  let runtime = null;
+  if (restart) {
+    runtime = await restartMaitianChrome(optNum(cdpPort));
+  }
+  res.json({ success: true, config, ...(runtime ? { runtime } : {}) });
+}));
+app.get('/api/maitian/chrome/ip-check', route('探测专用 Chrome 出口 IP 失败', async (req, res) => {
+  res.json(await probeMaitianChromeExitIps(optNum(req.query.cdpPort)));
+}));
+app.post('/api/maitian/bundles/validate', route('麦田文案与工程包校验失败', (req, res) => {
+  const body = req.body || {};
+  const respond = (result: any) => res.json({ success: true, ...result, validation: result });
+  if (body.publishJson && typeof body.publishJson === 'object') return respond(validateMaitianBundleObject(body.publishJson));
+  if (body.version !== undefined && body.platforms && typeof body.platforms === 'object') return respond(validateMaitianBundleObject(body));
+  if (body.bundleDir && !body.platform) {
+    const bundlesRoot = path.resolve(getDataDir(), 'maitian-bundles');
+    const rawTarget = String(body.bundleDir);
+    const safeDir = !rawTarget.includes(path.sep) && !rawTarget.includes('..')
+      ? path.resolve(bundlesRoot, path.basename(rawTarget)) : path.resolve(rawTarget);
+    if (!safeDir.startsWith(bundlesRoot + path.sep) && safeDir !== bundlesRoot) {
+      return res.status(403).json({ error: 'Forbidden: bundleDir must reside under maitian-bundles' });
     }
-  } catch (_) {}
+    const publishJsonFile = path.join(safeDir, 'publish.json');
+    if (!fs.existsSync(publishJsonFile)) return res.status(404).json({ error: `未找到 publish.json: ${publishJsonFile}` });
+    return respond(validateMaitianBundleObject(JSON.parse(fs.readFileSync(publishJsonFile, 'utf-8')), collectRelativeBundleFiles(safeDir)));
+  }
+  if (body.platform && typeof body.platform === 'string') {
+    const nested = (body.input && typeof body.input === 'object' ? body.input : null) || (body.copy && typeof body.copy === 'object' ? body.copy : null) || {};
+    return respond(validateMaitianPlatformCopy(body.platform, { ...nested, ...body }));
+  }
+  res.status(400).json({ error: '请提供 platform（单平台文案防限流校验）或 publishJson / bundleDir（工程包校验）' });
+}));
+app.get('/api/maitian/bundles', route('读取麦田工程包列表失败', (_req, res) => res.json(listMaitianBundles())));
+app.post('/api/maitian/bundles/export', route('编译生成麦田发布工程包失败', (req, res) => {
+  const { projectId, schedule, episode, requiredTags, platforms } = req.body || {};
+  if (!projectId || typeof projectId !== 'string') return res.status(400).json({ error: 'projectId 不能为空' });
+  const exported = exportProjectToMaitianBundle(projectId, {
+    schedule: schedule || undefined, episode: optNum(episode), requiredTags, platforms: Array.isArray(platforms) ? platforms : undefined,
+  });
+  res.json({ success: true, ...exported, bundle: exported });
+}));
+app.post('/api/maitian/publish/open', async (req, res) => {
+  try {
+    const { bundleDir, projectId, platforms, cdpPort } = req.body || {};
+    const target = bundleDir || projectId;
+    if (!target || typeof target !== 'string') return res.status(400).json({ error: 'bundleDir 或 projectId 不能为空' });
+    res.json(await openPublishTabsForBundle(target, Array.isArray(platforms) ? platforms : undefined, optNum(cdpPort)));
+  } catch (err: any) {
+    res.status(/未找到发布工程配置/.test(err?.message || '') ? 404 : 500).json({ error: err.message || '拉起平台上传页失败' });
+  }
+});
+app.post('/api/maitian/publish/autofill', async (req, res) => {
+  try {
+    const { bundleDir, projectId, platforms, cdpPort, mergeRetry } = req.body || {};
+    const target = bundleDir || projectId;
+    if (!target || typeof target !== 'string') return res.status(400).json({ error: 'bundleDir 或 projectId 不能为空' });
+    const job = await startMaitianAutoFill({
+      bundleDir: target,
+      platforms: Array.isArray(platforms) ? platforms : undefined,
+      cdpPort: optNum(cdpPort),
+      mergeRetry: Boolean(mergeRetry),
+    });
+    res.json({ success: true, job });
+  } catch (err: any) {
+    res.status(/未找到发布工程配置/.test(err?.message || '') ? 404 : 400).json({ error: err.message || '启动自动上传填表失败' });
+  }
+});
+app.get('/api/maitian/publish/job', route('读取自动填表进度失败', (_req, res) => {
+  res.json({ job: getMaitianAutoFillJob() });
+}));
+app.post('/api/maitian/publish/stop', route('停止自动填表失败', (_req, res) => {
+  res.json({ success: true, ...stopMaitianAutoFill() });
+}));
+app.post('/api/maitian/publish/focus', route('切换浏览器标签页失败', async (req, res) => {
+  const { tabId, cdpPort } = req.body || {};
+  if (!tabId || typeof tabId !== 'string') return res.status(400).json({ error: '缺少 tabId' });
+  const ok = await focusMaitianAutoFillTab(tabId, optNum(cdpPort));
+  res.json({ success: ok });
+}));
+app.get('/api/maitian/analytics', route('读取全平台长势数据失败', async (req, res) => {
+  const [runtime, analytics] = await Promise.all([getMaitianRuntimeStatus(optNum(req.query.cdpPort)), Promise.resolve(getSavedMaitianAnalytics())]);
+  res.json({ cdpRunning: runtime.cdpRunning, ...analytics });
+}));
+app.post('/api/maitian/collect', route('创作者后台数据采集异常', async (req, res) => {
+  const { platforms, xHandle, cdpPort } = req.body || {};
+  const result = await collectMaitianAnalytics({ platforms: Array.isArray(platforms) ? platforms : undefined, xHandle: cleanStr(xHandle), cdpPort: optNum(cdpPort) });
+  if (Array.isArray(result.postMetrics) && result.postMetrics.length) {
+    recordWorkSnapshots(
+      result.postMetrics
+        .filter((pm: any) => pm?.url || pm?.variantId || pm?.title)
+        .map((pm: any) => ({
+          accountId: `self:${normalizePlatformKey(pm.platform)}`,
+          workId: pm.url || pm.variantId || pm.title,
+          likes: pm.likes, favorites: pm.favorites, comments: pm.comments, shares: pm.shares, views: pm.views,
+        }))
+    );
+  }
+  invalidateMobileSnapshotCache();
+  res.json(result);
+}, { success: false, cdpRunning: false }));
+app.post('/api/maitian/post-metrics/query', route('单篇帖子数据查询异常', async (req, res) => {
+  const { url, title, platform, projectId, variantId, save = true, cdpPort } = req.body || {};
+  const cleanUrl = cleanStr(url);
+  if (!cleanUrl) return res.status(400).json({ success: false, cdpRunning: false, platform: null, metric: null, error: '请提供要查询的帖子公开链接 (url)' });
+  const result = await collectSinglePostByUrl({
+    url: cleanUrl, title: cleanStr(title), platform: cleanStr(platform), projectId: cleanStr(projectId),
+    variantId: cleanStr(variantId), save: save !== false, cdpPort: optNum(cdpPort),
+  });
+  if (result?.metric) {
+    const pm: any = result.metric;
+    recordWorkSnapshots([{
+      accountId: `self:${normalizePlatformKey(pm.platform || platform)}`,
+      workId: pm.url || cleanUrl,
+      likes: pm.likes, favorites: pm.favorites, comments: pm.comments, shares: pm.shares, views: pm.views,
+    }]);
+  }
+  invalidateMobileSnapshotCache();
+  res.json(result);
+}, { success: false, cdpRunning: false, platform: null, metric: null }));
+app.delete('/api/maitian/post-metrics', route('删除单篇数据记录失败', (req, res) => {
+  const url = cleanStr(req.body?.url) || cleanStr(req.query?.url);
+  if (!url) return res.status(400).json({ error: '缺少要删除的帖子链接 (url)' });
+  const result = deleteSavedPostMetric(url);
+  invalidateMobileSnapshotCache();
+  res.json({ success: true, ...result });
+}));
+
+// --- 17b. 5-Platform Auto-Discovery Sync & LAN/Tailscale Mobile Gateway ---
+app.get('/api/mobile-gateway/info', route('读取手机端网关信息失败', async (_req, res) => {
+  const info = getDesktopMobileGatewayInfo();
+  const runtime = await getMaitianRuntimeStatus(info.sync.state.cdpPort);
+  res.json({ ...info, cdpRunning: runtime.cdpRunning });
+}));
+app.post('/api/mobile-gateway/rotate-key', route('重置手机端访问口令失败', (_req, res) => {
+  rotateMobileAccessKey();
+  res.json({ success: true, ...getDesktopMobileGatewayInfo() });
+}));
+app.post('/api/mobile-gateway/cloud/push', route('推送最新快照到 Cloudflare 失败', async (_req, res) => {
+  const result = await pushSnapshotToCloudflare();
+  res.json({ ...result, info: getDesktopMobileGatewayInfo() });
+}));
+app.get('/api/mobile-gateway/snapshot', route('读取手机数据快照失败', (_req, res) => {
+  res.json(buildMobileSnapshot());
+}));
+app.get('/api/mobile-gateway/post', route('读取单条作品历史失败', (req, res) => {
+  const key = cleanStr(req.query?.postKey);
+  if (!key) return res.status(400).json({ error: '缺少 postKey' });
+  return sendOr404(res, getMobilePostDetail(key), '未找到该作品记录');
+}));
+app.get('/api/sync/five-platforms/status', route('读取 5 平台自动同步状态失败', async (_req, res) => {
+  const meta = getSyncRuntimeMeta();
+  const runtime = await getMaitianRuntimeStatus(meta.state.cdpPort);
+  res.json({ ...meta, cdpRunning: runtime.cdpRunning });
+}));
+app.post('/api/sync/five-platforms/run', route('5 平台自动查新与采数失败', async (req, res) => {
+  const platforms = Array.isArray(req.body?.platforms)
+    ? req.body.platforms.filter((p: unknown): p is SyncPlatformId => typeof p === 'string' && SYNC_PLATFORMS.includes(p as SyncPlatformId))
+    : undefined;
+  const result = await runFivePlatformAutoSync({
+    platforms,
+    cdpPort: optNum(req.body?.cdpPort),
+    trigger: 'manual',
+    forceRefresh: Boolean(req.body?.forceRefresh),
+    autoLaunchChrome: req.body?.autoLaunchChrome !== undefined ? Boolean(req.body.autoLaunchChrome) : undefined,
+  });
+  res.json({ ...result, cloudPush: await pushSnapshotToCloudflare().catch(() => ({ pushed: false })), snapshot: buildMobileSnapshot(true) });
+}));
+app.post('/api/sync/five-platforms/config', route('保存 5 平台自动同步配置失败', (req, res) => {
+  const { enabled, intervalMinutes, dailySweepHour, dailySweepMinute, platforms, autoLaunchChrome, cdpPort } = req.body || {};
+  const state = savePlatformSyncState({
+    ...(enabled !== undefined ? { enabled: Boolean(enabled) } : {}),
+    ...(intervalMinutes !== undefined ? { intervalMinutes: Number(intervalMinutes) } : {}),
+    ...(dailySweepHour !== undefined ? { dailySweepHour: Number(dailySweepHour) } : {}),
+    ...(dailySweepMinute !== undefined ? { dailySweepMinute: Number(dailySweepMinute) } : {}),
+    ...(Array.isArray(platforms) ? { platforms } : {}),
+    ...(autoLaunchChrome !== undefined ? { autoLaunchChrome: Boolean(autoLaunchChrome) } : {}),
+    ...(cdpPort !== undefined ? { cdpPort: Number(cdpPort) } : {}),
+  });
+  res.json({ success: true, state });
+}));
+
+// --- 18. 100x Autonomous Factory & Self-Evolving Skill Compounding Engine ---
+app.get('/api/factory/overview', route('读取自治工厂总览失败', async (_req, res) => {
+  res.json({
+    skills: getAllLiveSkillsSummary(),
+    hunter: getDailyHunterState(),
+    signals: getIntelSignals('pending'),
+    proposals: getEvolutionProposals(),
+    events: getEvolutionEvents().slice(0, 30),
+    geminiCli: await getGeminiCliStatus(),
+  });
+}));
+
+app.post('/api/factory/hunter/config', route('保存每日自动寻题配置失败', (req, res) => {
+  const { enabled, scheduledHour, scheduledMinute, tracks, includeTikHub } = req.body || {};
+  const hunter = saveDailyHunterState({
+    ...(enabled !== undefined ? { enabled: Boolean(enabled) } : {}),
+    ...(scheduledHour !== undefined ? { scheduledHour: Number(scheduledHour) } : {}),
+    ...(scheduledMinute !== undefined ? { scheduledMinute: Number(scheduledMinute) } : {}),
+    ...(Array.isArray(tracks) ? { tracks } : {}),
+    ...(includeTikHub !== undefined ? { includeTikHub: Boolean(includeTikHub) } : {}),
+  });
+  res.json({ success: true, hunter });
+}));
+
+app.post('/api/factory/intel/sweep', route('双核情报扫描失败', async (req, res) => {
+  const { query, tracks, includeTikHub } = req.body || {};
+  const sweep = await runDualCoreIntelSweep({
+    query: cleanStr(query),
+    tracks: Array.isArray(tracks) ? tracks : undefined,
+    includeTikHub: includeTikHub !== undefined ? Boolean(includeTikHub) : undefined,
+  });
+  invalidateMobileSnapshotCache();
+  pushSnapshotToCloudflare().catch(() => {});
+  res.json({
+    success: true,
+    ...sweep,
+    hunter: getDailyHunterState(),
+  });
+}));
+
+app.post('/api/factory/research', route('自定选题全网深搜失败', async (req, res) => {
+  const { topic, includeTikHub } = req.body || {};
+  if (!cleanStr(topic)) return res.status(400).json({ error: '请输入你想深搜的选题或想法' });
+  const dossier = await researchCustomTopic(cleanStr(topic)!, { includeTikHub: Boolean(includeTikHub) });
+  res.json({ success: true, dossier });
+}));
+
+app.post('/api/factory/research/adopt', route('采纳深搜证据包立项失败', (req, res) => {
+  const { topic, userAngle, evidence } = req.body || {};
+  if (!cleanStr(topic)) return res.status(400).json({ error: '选题标题不能为空' });
+  const result = adoptResearchDossier({
+    topic: cleanStr(topic)!,
+    userAngle: cleanStr(userAngle),
+    evidence: Array.isArray(evidence) ? evidence : [],
+  });
+  res.json({ success: true, ...result });
+}));
+
+app.post('/api/factory/intel/custom', route('收藏或搜寻自定义兴趣失败', async (req, res) => {
+  const input = cleanStr(req.body?.input);
+  if (!input) return res.status(400).json({ error: '请输入想看的话题或粘贴链接' });
+  const result = await shareOrSearchCustomInterest(input);
+  invalidateMobileSnapshotCache();
+  pushSnapshotToCloudflare().catch(() => {});
+  res.json({ success: true, ...result, snapshot: buildMobileSnapshot(true) });
+}));
+
+app.post('/api/factory/intel/ingest', route('录入情报信号失败', (req, res) => {
+  const { title, summary, url, source, originRegion, overseasMomentum, domesticSupplyCount, quotes } = req.body || {};
+  if (!cleanStr(title)) return res.status(400).json({ error: '信号标题不能为空' });
+  const signal = ingestIntelSignal({
+    title: cleanStr(title)!, summary: cleanStr(summary), url: cleanStr(url), source, originRegion,
+    overseasMomentum: optNum(overseasMomentum), domesticSupplyCount: optNum(domesticSupplyCount),
+    quotes: Array.isArray(quotes) ? quotes : undefined,
+  });
+  res.json({ success: true, signal });
+}));
+
+app.post('/api/factory/intel/:id/triage', route('选题裁决失败', (req, res) => {
+  const { decision, userAngle, rejectReason, banKeyword } = req.body || {};
+  if (decision !== 'accept' && decision !== 'reject') {
+    return res.status(400).json({ error: 'decision 必须为 accept 或 reject' });
+  }
+  const result = updateIntelSignalStatus(req.params.id, decision, { userAngle: cleanStr(userAngle), rejectReason: cleanStr(rejectReason) });
+  const feedback = recordTriageFeedback({
+    title: result.signal.title,
+    summary: result.signal.summary,
+    source: result.signal.source,
+    overseasMomentum: result.signal.overseasMomentum,
+    domesticCount: result.signal.domesticSupplyCount,
+    matchedThemes: result.signal.score.matchedThemes,
+    decision,
+    rejectReason: cleanStr(rejectReason),
+    banKeyword: cleanStr(banKeyword),
+  });
+  invalidateMobileSnapshotCache();
+  pushSnapshotToCloudflare().catch(() => {});
+  res.json({ success: true, ...result, proposals: feedback.proposals });
+}));
+
+app.post('/api/factory/compile', route('100x 并发编译失败', async (req, res) => {
+  const { projectId, title, masterContent, userAngle, platforms, hookId, useModel, model, persistToProject, exportMaitian } = req.body || {};
+  if (!cleanStr(projectId) && !cleanStr(title)) return res.status(400).json({ error: 'projectId 或 title 不能为空' });
+  const result = await compileProjectParallel({
+    projectId: cleanStr(projectId), title: cleanStr(title), masterContent: typeof masterContent === 'string' ? masterContent : undefined,
+    userAngle: cleanStr(userAngle), platforms: Array.isArray(platforms) ? platforms : undefined,
+    hookId: cleanStr(hookId), useModel: Boolean(useModel), model: cleanStr(model), persistToProject: persistToProject !== false, exportMaitian: Boolean(exportMaitian),
+  });
+  res.json({ success: true, ...result });
+}));
+
+app.post('/api/factory/cover/generate', route('Gemini 生成封面失败', async (req, res) => {
+  const { prompt, aspectRatio = '3:4', projectId } = req.body || {};
+  if (!cleanStr(prompt)) return res.status(400).json({ error: '生图提示词 prompt 不能为空' });
+  const ratio = (['16:9', '4:3', '3:4', '1:1'] as const).includes(aspectRatio) ? aspectRatio : '3:4';
+  const uploadsDir = path.resolve(db.getDataDir(), 'media', 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const fileName = `gemini_cover_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`;
+  const outPath = path.join(uploadsDir, fileName);
+  const gen = await generateCoverWithGeminiCli({ prompt: cleanStr(prompt)!, aspectRatio: ratio, outPath });
+  const savedFile = path.basename(gen.savedPath);
+  const dim = inspectImageDimensions(gen.savedPath);
+  res.json({
+    success: true,
+    model: gen.model,
+    aspectRatio: ratio,
+    projectId: cleanStr(projectId),
+    url: `/api/assets/uploads/${savedFile}`,
+    path: gen.savedPath,
+    width: dim.valid ? dim.width : undefined,
+    height: dim.valid ? dim.height : undefined,
+  });
+}));
+
+app.post('/api/factory/evolve/diff', route('改稿 Diff 蒸馏失败', async (req, res) => {
+  const { aiDraft, userFinal, platform, projectId, variantId, hookType, autoApply } = req.body || {};
+  if (typeof aiDraft !== 'string' || typeof userFinal !== 'string') {
+    return res.status(400).json({ error: 'aiDraft 与 userFinal 必须为字符串' });
+  }
+  if (cleanStr(projectId) && cleanStr(variantId)) {
+    db.updateVariant(cleanStr(projectId)!, cleanStr(variantId)!, { content: userFinal });
+  }
+  const result = await recordEditDiff({
+    aiDraft, userFinal, platform: cleanStr(platform) || 'x',
+    projectId: cleanStr(projectId), variantId: cleanStr(variantId), hookType: cleanStr(hookType), autoApply: Boolean(autoApply),
+  });
+  res.json({ success: true, ...result });
+}));
+
+app.post('/api/factory/evolve/analyze', route('复利归因分析失败', (_req, res) => {
+  res.json({ success: true, ...analyzeTelemetryAndProposeSpinouts() });
+}));
+
+app.post('/api/factory/evolve/proposals/:id/apply', route('应用 Skill 进化提案失败', (req, res) => {
+  res.json({ success: true, ...applyEvolutionProposal(req.params.id), skills: getAllLiveSkillsSummary() });
+}));
+
+app.post('/api/factory/intel/preview', route('拉取原文预览失败', async (req, res) => {
+  const { url, storyUrl } = req.body || {};
+  if (!cleanStr(url) && !cleanStr(storyUrl)) return res.status(400).json({ error: '缺少原文链接 url 或 storyUrl' });
+  const preview = await previewIntelSource({ url: cleanStr(url), storyUrl: cleanStr(storyUrl) });
+  res.json({ success: true, preview });
+}));
+
+app.post('/api/factory/evolve/exemplar', route('收录声线范本失败', (req, res) => {
+  const { text, platform, hookType, sourceUrl } = req.body || {};
+  if (!cleanStr(text)) return res.status(400).json({ error: '范本内容不能为空' });
+  const result = promoteExemplarDirect({
+    text: cleanStr(text)!, platform: cleanStr(platform), hookType: cleanStr(hookType), sourceUrl: cleanStr(sourceUrl),
+  });
+  res.json({ success: true, ...result, skills: getAllLiveSkillsSummary() });
+}));
+
+app.delete('/api/factory/evolve/exemplar/:id', route('移除声线范本失败', (req, res) => {
+  const result = removeGoldenExemplar(req.params.id);
+  res.json({ success: true, ...result, skills: getAllLiveSkillsSummary() });
+}));
+
+app.post('/api/factory/evolve/proposals/:id/dismiss', route('忽略进化提案失败', (req, res) => {
+  res.json({ success: true, proposal: dismissEvolutionProposal(req.params.id) });
+}));
+
+// --- Single-Process Production Frontend Hosting (dist/) ---
+if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+  app.use(
+    express.static(DIST_DIR, {
+      index: 'index.html',
+      maxAge: '1h',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) res.setHeader('Cache-Control', 'no-cache');
+      },
+    })
+  );
+  app.get(/^\/(?!api(?:\/|$)).*/, (_req, res) => {
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
 }
 
-// Background timers (PRD 7.4 & UC-21, UC-31, UC-32)
+// --- Background Timers & Loopback-Only Listener ---
+function autoImportPendingIncoming() {
+  try {
+    for (const importId of handoffService.scanPendingIncoming()) {
+      try { handoffService.importIncoming(importId); } catch {}
+    }
+  } catch {}
+}
 setInterval(autoImportPendingIncoming, 3000);
 setInterval(checkSchedulerTick, 30000);
+setInterval(checkDailyHunterTick, 60000);
+setInterval(checkNightlyXSyncTick, 60000);
+setInterval(checkPlatformSyncTick, 60000);
+setInterval(checkCloudOpsSyncTick, 60000);
 setTimeout(autoImportPendingIncoming, 1000);
 setTimeout(checkSchedulerTick, 2000);
+setTimeout(checkDailyHunterTick, 3500);
+setTimeout(checkNightlyXSyncTick, 4500);
+setTimeout(checkCloudOpsSyncTick, 5500);
+setTimeout(checkPlatformSyncTick, 6500);
 
-// EXPLICIT LOOPBACK BINDING ONLY (PRD Boundary Requirement: 127.0.0.1)
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`🚀 内容工作台后端服务已启动 (Loopback Only): http://127.0.0.1:${PORT}`);
+const server = app.listen(PORT, '127.0.0.1', () => {
+  console.log(`🚀 内容工作台服务已启动 (Loopback Only): http://127.0.0.1:${PORT}${fs.existsSync(path.join(DIST_DIR, 'index.html')) ? ' [单进程前端托管已启用]' : ''}`);
+  if ((PORT === 3001 || process.env.MOBILE_PORT) && process.env.DISABLE_MOBILE_GATEWAY !== 'true') {
+    startMobileGatewayServer();
+  }
 });
+
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  });
+}

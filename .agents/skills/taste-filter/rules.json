@@ -1,0 +1,196 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-16T09:11:45.993Z",
+  "minAlphaScore": 50,
+  "mustHitThemes": [
+    {
+      "term": "提示词",
+      "weight": 22
+    },
+    {
+      "term": "Prompt",
+      "weight": 22
+    },
+    {
+      "term": "玩法",
+      "weight": 20
+    },
+    {
+      "term": "实测",
+      "weight": 20
+    },
+    {
+      "term": "怎么用",
+      "weight": 20
+    },
+    {
+      "term": "made this",
+      "weight": 22
+    },
+    {
+      "term": "showcase",
+      "weight": 20
+    },
+    {
+      "term": "长文",
+      "weight": 18
+    },
+    {
+      "term": "指南",
+      "weight": 18
+    },
+    {
+      "term": "心得",
+      "weight": 18
+    },
+    {
+      "term": "教程",
+      "weight": 18
+    },
+    {
+      "term": "工作流",
+      "weight": 18
+    },
+    {
+      "term": "案例",
+      "weight": 16
+    },
+    {
+      "term": "搓视频",
+      "weight": 20
+    },
+    {
+      "term": "3D",
+      "weight": 16
+    },
+    {
+      "term": "Blender",
+      "weight": 18
+    },
+    {
+      "term": "Skill",
+      "weight": 16
+    },
+    {
+      "term": "效率工具",
+      "weight": 16
+    },
+    {
+      "term": "免费工具",
+      "weight": 16
+    },
+    {
+      "term": "GPT-6.3",
+      "weight": 14
+    },
+    {
+      "term": "Astra",
+      "weight": 14
+    },
+    {
+      "term": "Claude",
+      "weight": 12
+    },
+    {
+      "term": "Gemini",
+      "weight": 12
+    },
+    {
+      "term": "Codex",
+      "weight": 12
+    },
+    {
+      "term": "一人公司",
+      "weight": 14
+    },
+    {
+      "term": "独立开发",
+      "weight": 14
+    },
+    {
+      "term": "跨境",
+      "weight": 14
+    },
+    {
+      "term": "自动化",
+      "weight": 14
+    },
+    {
+      "term": "副业",
+      "weight": 12
+    }
+  ],
+  "bannedPatterns": [
+    {
+      "term": "娱乐八卦",
+      "penalty": 40,
+      "reason": "与账号赛道无关"
+    },
+    {
+      "term": "明星绯闻",
+      "penalty": 45,
+      "reason": "低价值口水瓜"
+    },
+    {
+      "term": "后量子密码",
+      "penalty": 40,
+      "reason": "过于深奥学术，大众不看"
+    },
+    {
+      "term": "密码学",
+      "penalty": 38,
+      "reason": "过于深奥学术，不适合短视频/实用分享"
+    },
+    {
+      "term": "风险评级",
+      "penalty": 35,
+      "reason": "安全评审类报道偏枯燥深奥"
+    },
+    {
+      "term": "安全评级",
+      "penalty": 35,
+      "reason": "安全评审类报道偏枯燥深奥"
+    },
+    {
+      "term": "监管法案",
+      "penalty": 35,
+      "reason": "政策法规报道缺乏实操乐趣"
+    },
+    {
+      "term": "反垄断",
+      "penalty": 30,
+      "reason": "行业诉讼新闻缺乏实操价值"
+    },
+    {
+      "term": "未达内部目标",
+      "penalty": 28,
+      "reason": "财报/营收八卦缺乏玩法价值"
+    },
+    {
+      "term": "人事变动",
+      "penalty": 30,
+      "reason": "高管变动新闻无实操价值"
+    },
+    {
+      "term": "融资估值",
+      "penalty": 28,
+      "reason": "纯融资新闻缺乏普通人可用内容"
+    },
+    {
+      "term": "循环模型",
+      "penalty": 25,
+      "reason": "偏底层学术架构"
+    }
+  ],
+  "preferredAngles": [
+    "看大家用新模型做出了什么惊艳或好玩的作品，直接拆解怎么复刻",
+    "提炼可直接抄作业的提示词与工作流技巧",
+    "把高质量 AI 实战长文翻成大白话，提炼普通人立刻能用的 3 个动作"
+  ],
+  "triageStats": {
+    "accepted": 3,
+    "rejected": 0,
+    "rejectReasons": {}
+  },
+  "evolutionLog": []
+}

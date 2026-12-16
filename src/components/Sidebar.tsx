@@ -1,419 +1,115 @@
 import React from 'react';
-import { 
-  Search, 
-  Calendar, 
-  Layers, 
-  Compass, 
-  PenTool, 
-  CheckSquare, 
-  BarChart3, 
-  Share2, 
-  ExternalLink, 
-  User, 
-  Settings, 
-  Moon, 
-  Sun,
-  Video,
-  FileText,
-  ChevronRight
-} from 'lucide-react';
+import { Search, Calendar, Layers, Compass, PenTool, Settings, Moon, Sun, FileText, ChevronRight, Zap, DollarSign, Inbox, Feather, Menu, X, Send, Plus, Smartphone, Flame } from 'lucide-react';
+import type { PlatformType } from '../types';
 
 interface SidebarProps {
   activeTab: string;
+  activeProjectPlatform?: PlatformType;
   onTabChange: (tab: string, platform?: string) => void;
   onOpenSettings: () => void;
   onOpenSearch: () => void;
+  onOpenQuickCapture: () => void;
   isDarkMode: boolean;
   onToggleTheme: () => void;
   counts?: {
-    todayDeficit?: number;
-    projectsCount?: number;
-    sourcesCount?: number;
-    leadsCount?: number;
-    receiptsCount?: number;
-    benchmarksCount?: number;
-    readyCount?: number;
+    todayDeficit?: number; projectsCount?: number; sourcesCount?: number; leadsCount?: number;
+    receiptsCount?: number; pendingHandoffCount?: number; benchmarksCount?: number; readyCount?: number;
     platformCounts?: Record<string, { ready: number; published: number }>;
   };
 }
 
+const SUB_PLATFORMS: Array<[PlatformType, string]> = [
+  ['xiaohongshu', '小红书'], ['gzh', '公众号'], ['douyin', '抖音'], ['channels', '视频号'],
+];
+
 export const Sidebar: React.FC<SidebarProps> = ({
-  activeTab,
-  onTabChange,
-  onOpenSettings,
-  onOpenSearch,
-  isDarkMode,
-  onToggleTheme,
-  counts
+  activeTab, activeProjectPlatform, onTabChange, onOpenSettings,
+  onOpenSearch, onOpenQuickCapture, isDarkMode, onToggleTheme, counts,
 }) => {
+  const [expanded, setExpanded] = React.useState(false);
+  const navigate = (tab: string, platform?: PlatformType) => {
+    onTabChange(tab, platform);
+    setExpanded(false);
+  };
+  const xCounts = counts?.platformCounts?.x;
+  const deficitText = counts?.todayDeficit != null ? (counts.todayDeficit > 0 ? `缺 ${counts.todayDeficit}` : '达标') : '冲刺';
+  const item = (tab: string, icon: React.ReactNode, label: string, count?: React.ReactNode, aliases: string[] = []) => (
+    <button type="button" onClick={() => navigate(tab)} className="studio-nav"
+      aria-current={activeTab === tab || aliases.includes(activeTab) ? 'page' : undefined}>
+      {icon}{label}
+      {count != null && <span className="nav-count">{count}</span>}
+    </button>
+  );
+
   return (
-    <aside className="w-56 shrink-0 bg-[#111215] text-slate-300 flex flex-col justify-between border-r border-slate-800/80 min-h-screen select-none font-sans z-30">
-      {/* Top Section */}
-      <div className="p-3.5 space-y-4">
-        {/* Brand Logo & Title */}
-        <div className="flex items-start space-x-2.5 px-1 pt-1">
-          {/* Feather/Spiral Crimson Icon */}
-          <div className="w-7 h-7 shrink-0 text-[#e1523d] flex items-center justify-center">
-            <svg viewBox="0 0 32 32" fill="none" className="w-6 h-6">
-              <path
-                d="M8 26C12 26 16 23 20 18C24 13 25 8 24 5C21 6 16 10 12 15C8 20 6 24 8 26Z"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M14 17L9 22"
-                stroke="#f97316"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </svg>
-          </div>
-
-          <div className="space-y-0.5 min-w-0">
-            <div className="text-sm font-bold text-white tracking-wide">
-              passenger的工作台
-            </div>
-            <button
-              onClick={() => onTabChange('persona')}
-              className="text-[10px] text-slate-500 hover:text-slate-300 flex items-center space-x-0.5 transition-colors"
-            >
-              <span className="truncate">我是谁 · 找到谁 · 卖什么</span>
-              <ChevronRight className="w-2.5 h-2.5 shrink-0" />
-            </button>
-          </div>
-        </div>
-
-        {/* Search bar */}
-        <div
-          onClick={onOpenSearch}
-          className="flex items-center justify-between px-2.5 py-1.5 bg-[#1a1c21] hover:bg-[#20232a] border border-slate-800/80 rounded-lg text-xs text-slate-400 cursor-pointer transition-colors"
-        >
-          <div className="flex items-center space-x-2">
-            <Search className="w-3.5 h-3.5 text-slate-500" />
-            <span className="text-[11px] text-slate-400">搜索页面和选题</span>
-          </div>
-          <kbd className="text-[10px] bg-slate-800 text-slate-400 px-1 py-0.2 rounded font-mono border border-slate-700">
-            ⌘K
-          </kbd>
-        </div>
-
-        {/* Main Workflow Nav Items */}
-        <nav className="space-y-0.5 text-xs">
-          {/* 今天 */}
-          <button
-            onClick={() => onTabChange('today')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'today' || activeTab === 'kpi'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>今天</span>
-            <span className="text-[10px] text-amber-500/90 font-mono">
-              {counts?.todayDeficit != null ? (counts.todayDeficit > 0 ? `缺 ${counts.todayDeficit}` : '达标') : '减 2'}
-            </span>
-          </button>
-
-          {/* 𝕏 推特主页面 (Dedicated Primary Studio - 15-20篇/天) */}
-          <button
-            onClick={() => onTabChange('twitter')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'twitter'
-                ? 'bg-sky-500/20 text-sky-400 font-medium border border-sky-500/30 shadow-xs'
-                : 'text-slate-200 hover:bg-[#181a1f] hover:text-white'
-            }`}
-          >
-            <div className="flex items-center space-x-1.5">
-              <span className="w-3.5 h-3.5 rounded bg-white text-black font-black text-[10px] flex items-center justify-center leading-none">
-                𝕏
-              </span>
-              <span className="font-semibold text-slate-100">推特工作台</span>
-            </div>
-            <span className="text-[9px] px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-400 font-mono border border-sky-500/20">
-              15-20篇
-            </span>
-          </button>
-
-          {/* 项目工坊 (ContentProject & Variant Editor) */}
-          <button
-            onClick={() => onTabChange('projects')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'projects'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>项目工坊</span>
-            <span className="text-[10px] text-slate-400 font-mono">{counts?.projectsCount ?? 0}</span>
-          </button>
-
-          {/* 原文素材 (Article Sources) */}
-          <button
-            onClick={() => onTabChange('sources')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'sources'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>原文素材</span>
-            <span className="text-[10px] text-slate-400 font-mono">{counts?.sourcesCount ?? 0}</span>
-          </button>
-
-          {/* 进项 */}
-          <button
-            onClick={() => onTabChange('benchmarks')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'benchmarks' || activeTab === 'radar' || activeTab === 'ideas'
-                ? 'bg-[#22252c] text-white font-medium shadow-xs'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>进项</span>
-            <span className="text-[10px] text-slate-400 font-mono">{counts?.benchmarksCount ?? 0}</span>
-          </button>
-
-          {/* 排期 */}
-          <button
-            onClick={() => onTabChange('schedule')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'schedule'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>排期</span>
-          </button>
-
-          {/* 加工中 */}
-          <button
-            onClick={() => onTabChange('studio')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'studio'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>文案加工</span>
-            {counts?.readyCount ? (
-              <span className="text-[10px] text-orange-400 font-mono">{counts.readyCount} 待发</span>
-            ) : null}
-          </button>
-
-          {/* 收益线索 */}
-          <button
-            onClick={() => onTabChange('leads')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'leads'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>收益线索</span>
-            <span className="text-[10px] text-amber-500/80 font-mono">{counts?.leadsCount ?? 0}</span>
-          </button>
-
-          {/* 任务回执 */}
-          <button
-            onClick={() => onTabChange('receipts')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors ${
-              activeTab === 'receipts'
-                ? 'bg-[#22252c] text-white font-medium'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <span>任务回执</span>
-            <span className="text-[10px] text-slate-400 font-mono">{counts?.receiptsCount ?? 0}</span>
-          </button>
-        </nav>
-
-        {/* Platform Section: 5 Standard PRD Platforms */}
-        <div className="space-y-0.5 pt-2">
-          <div className="text-[11px] text-slate-500 font-medium px-2.5 py-1">
-            五大发布平台
-          </div>
-
-          {/* 1. X (推特) */}
-          <button
-            onClick={() => onTabChange('twitter')}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
-              activeTab === 'twitter'
-                ? 'bg-sky-500/20 text-sky-400 font-medium border border-sky-500/30'
-                : 'text-slate-400 hover:bg-[#181a1f] hover:text-slate-200'
-            }`}
-          >
-            <div className="flex items-center space-x-2">
-              <span className="w-4 h-4 rounded bg-slate-900 border border-slate-700 text-[10px] font-bold text-white flex items-center justify-center">
-                𝕏
-              </span>
-              <span>X (推特独立主页)</span>
-            </div>
-            {counts?.platformCounts?.x?.ready ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-400 border border-amber-800/40">
-                {counts.platformCounts.x.ready} 待发
-              </span>
-            ) : counts?.platformCounts?.x?.published ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400">
-                {counts.platformCounts.x.published} 已发
-              </span>
-            ) : null}
-          </button>
-
-          {/* 2. 小红书 */}
-          <button
-            onClick={() => onTabChange('matrix', 'xiaohongshu')}
-            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-[#181a1f] hover:text-slate-200 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <span className="w-4 h-4 rounded bg-rose-950 text-[10px] font-bold text-rose-400 flex items-center justify-center">
-                红
-              </span>
-              <span>小红书</span>
-            </div>
-            {counts?.platformCounts?.xiaohongshu?.ready ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-400 border border-amber-800/40">
-                {counts.platformCounts.xiaohongshu.ready} 待发
-              </span>
-            ) : counts?.platformCounts?.xiaohongshu?.published ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400">
-                {counts.platformCounts.xiaohongshu.published} 已发
-              </span>
-            ) : null}
-          </button>
-
-          {/* 3. 微信公众号 */}
-          <button
-            onClick={() => onTabChange('matrix', 'wechatArticle')}
-            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-[#181a1f] hover:text-slate-200 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <span className="w-4 h-4 rounded bg-emerald-950 text-[10px] font-bold text-emerald-400 flex items-center justify-center">
-                公
-              </span>
-              <span>微信公众号</span>
-            </div>
-            {counts?.platformCounts?.gzh?.ready ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-400 border border-amber-800/40">
-                {counts.platformCounts.gzh.ready} 待发
-              </span>
-            ) : counts?.platformCounts?.gzh?.published ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400">
-                {counts.platformCounts.gzh.published} 已发
-              </span>
-            ) : null}
-          </button>
-
-          {/* 4. 抖音 */}
-          <button
-            onClick={() => onTabChange('matrix', 'douyin')}
-            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-[#181a1f] hover:text-slate-200 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <span className="w-4 h-4 rounded bg-slate-800 text-[10px] font-bold text-white flex items-center justify-center">
-                抖
-              </span>
-              <span>抖音</span>
-            </div>
-            {counts?.platformCounts?.douyin?.ready ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-400 border border-amber-800/40">
-                {counts.platformCounts.douyin.ready} 待发
-              </span>
-            ) : counts?.platformCounts?.douyin?.published ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400">
-                {counts.platformCounts.douyin.published} 已发
-              </span>
-            ) : null}
-          </button>
-
-          {/* 5. 微信视频号 */}
-          <button
-            onClick={() => onTabChange('matrix', 'wechatChannels')}
-            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:bg-[#181a1f] hover:text-slate-200 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <span className="w-4 h-4 rounded bg-emerald-950 text-[10px] font-bold text-emerald-400 flex items-center justify-center">
-                视
-              </span>
-              <span>视频号</span>
-            </div>
-            {counts?.platformCounts?.channels?.ready ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-400 border border-orange-800/40">
-                {counts.platformCounts.channels.ready} 待发
-              </span>
-            ) : counts?.platformCounts?.channels?.published ? (
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400">
-                {counts.platformCounts.channels.published} 已发
-              </span>
-            ) : null}
+    <aside className="sticky top-0 z-30 flex max-h-dvh shrink-0 flex-col border-b border-subtle bg-sidebar md:h-dvh md:w-60 md:border-b-0 md:border-r">
+      <div className="flex items-center gap-2.5 px-5 py-4 md:pt-6">
+        <Feather className="h-6 w-6 shrink-0 text-accent" />
+        <div>
+          <div className="text-sm font-bold">passenger 的工作台</div>
+          <button onClick={() => navigate('persona')} className="mt-1 flex items-center text-[11px] text-muted hover:text-primary">
+            我是谁 · 找到谁 · 卖什么<ChevronRight className="h-3 w-3" />
           </button>
         </div>
+        <button className="nav-tool ml-auto md:hidden" aria-label="切换导航" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? <X size={18} /> : <Menu size={18} />}
+        </button>
       </div>
-
-      {/* Bottom Footer Section */}
-      <div className="p-3.5 border-t border-slate-800/80 space-y-3">
-        {/* User Profile */}
-        <div 
-          onClick={() => onTabChange('persona')}
-          className="flex items-center space-x-2 px-1 cursor-pointer hover:opacity-80 transition-opacity"
-        >
-          <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-          <span className="text-xs font-semibold text-slate-200">Anna</span>
-          <span className="text-[10px] text-slate-500">内容主编</span>
-        </div>
-
-        {/* Settings & Platform Buttons */}
-        <div className="space-y-2 pt-1">
-          <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
-            <span>设置</span>
-            <button
-              onClick={onOpenSettings}
-              className="text-slate-400 hover:text-white transition-colors"
-            >
-              <Settings className="w-3.5 h-3.5" />
+      <div className={`${expanded ? 'flex' : 'hidden'} min-h-0 flex-1 flex-col md:flex`}>
+        <div className="flex-1 space-y-5 overflow-y-auto px-3 pb-5">
+          <div className="space-y-1">
+            <button onClick={onOpenSearch} className="studio-nav border border-subtle bg-surface text-xs">
+              <Search />搜索项目、推文与选题<kbd className="nav-key">⌘K</kbd>
+            </button>
+            <button onClick={onOpenQuickCapture} className="studio-nav text-xs">
+              <Plus className="text-accent" />闪念灵感与链接速记<kbd className="nav-key">⌘J</kbd>
             </button>
           </div>
-
-          {/* Quick Platform Icons Row: 抖 视 红 公 X B Y */}
-          <div className="flex items-center space-x-1.5 px-0.5">
-            <span title="抖音" onClick={() => onTabChange('matrix', 'douyin')} className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300 font-bold flex items-center justify-center cursor-pointer">
-              抖
-            </span>
-            <span title="视频号" onClick={() => onTabChange('matrix', 'wechatChannels')} className="w-5 h-5 rounded bg-emerald-900/60 hover:bg-emerald-900 text-[10px] text-emerald-300 font-bold flex items-center justify-center cursor-pointer">
-              视
-            </span>
-            <span title="小红书" onClick={() => onTabChange('matrix', 'xiaohongshu')} className="w-5 h-5 rounded bg-rose-950 hover:bg-rose-900 text-[10px] text-rose-300 font-bold flex items-center justify-center cursor-pointer">
-              红
-            </span>
-            <span title="微信公众号" onClick={() => onTabChange('matrix', 'wechatArticle')} className="w-5 h-5 rounded bg-emerald-950 hover:bg-emerald-900 text-[10px] text-emerald-400 font-bold flex items-center justify-center cursor-pointer">
-              公
-            </span>
-            <span title="推特 / X" onClick={() => onTabChange('matrix', 'twitter')} className="w-5 h-5 rounded bg-black border border-slate-700 text-[10px] text-white font-bold flex items-center justify-center cursor-pointer">
-              X
-            </span>
-            <span title="B站" onClick={() => onTabChange('matrix')} className="w-5 h-5 rounded bg-sky-950 text-[10px] text-sky-400 font-bold flex items-center justify-center cursor-pointer">
-              B
-            </span>
-            <span title="YouTube" onClick={() => onTabChange('matrix')} className="w-5 h-5 rounded bg-rose-900 text-[10px] text-rose-200 font-bold flex items-center justify-center cursor-pointer">
-              Y
-            </span>
-          </div>
-
-          {/* Disassembly Status */}
-          <div className="text-[10px] text-slate-500 px-1 flex items-center space-x-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-slate-600 inline-block" />
-            <span>0 个拆解进行中</span>
-          </div>
-
-          {/* Theme Toggle Button */}
-          <button
-            onClick={onToggleTheme}
-            className="w-full py-1 px-2 bg-[#191b20] hover:bg-[#20232a] border border-slate-800 rounded text-[11px] text-slate-400 hover:text-slate-200 text-center transition-colors flex items-center justify-center space-x-1.5"
-          >
-            {isDarkMode ? <Sun className="w-3 h-3 text-amber-400" /> : <Moon className="w-3 h-3 text-slate-400" />}
-            <span>切换深浅色</span>
+          <nav aria-label="日常创作" className="space-y-0.5">
+            <h2 className="nav-group">日常创作</h2>
+            {item('briefing', <Flame />, '今日热点早报', '07:30 精选')}
+            {item('factory', <Zap />, '100x 自治工厂', '复利 Skill')}
+            {item('today', <Calendar />, '今天 · 进度与排期', deficitText, ['kpi', 'schedule'])}
+            {item('twitter', <span className="w-4 text-center">𝕏</span>, '推特主战场',
+              xCounts?.ready ? `${xCounts.ready} 待发` : xCounts?.published ? `${xCounts.published} 已发` : '15-20/天')}
+            {item('projects', <Layers />, '项目与多平台工坊', counts?.projectsCount ?? 0)}
+            <div className="ml-[18px] border-l border-strong pl-2">
+              {SUB_PLATFORMS.map(([key, label]) => {
+                const stat = counts?.platformCounts?.[key];
+                const selected = activeTab === 'projects' && activeProjectPlatform === key;
+                return (
+                  <button key={key} onClick={() => navigate('projects', key)} aria-pressed={selected}
+                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-1 text-xs hover:bg-surface-hover ${selected ? 'font-semibold text-accent' : 'text-muted'}`}>
+                    {label}
+                    <span className="text-[11px]">{stat?.ready ? `${stat.ready} 待发` : stat?.published ? `${stat.published} 已发` : null}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {item('maitian', <Send />, '麦田多平台分发', '6 平台')}
+            {item('mobile', <Smartphone />, '手机数据台', '5 平台同步')}
+          </nav>
+          <nav aria-label="输入与精修" className="space-y-0.5">
+            <h2 className="nav-group">输入与精修</h2>
+            {item('sources', <FileText />, '原文素材与拆解', counts?.sourcesCount ?? 0)}
+            {item('benchmarks', <Compass />, '对标与爆款雷达', counts?.benchmarksCount ?? 0, ['radar', 'ideas'])}
+            {item('studio', <PenTool />, '单篇精修与矩阵包', counts?.readyCount ? `${counts.readyCount} 待发` : null, ['matrix'])}
+          </nav>
+          <nav aria-label="商业与系统" className="space-y-0.5">
+            <h2 className="nav-group">商业与系统</h2>
+            {item('leads', <DollarSign />, '商业收益线索', counts?.leadsCount ?? 0)}
+            {item('receipts', <Inbox />, '任务与捕获回执', counts?.pendingHandoffCount ? `${counts.pendingHandoffCount} 待导` : counts?.receiptsCount ?? 0)}
+          </nav>
+        </div>
+        <div className="flex items-center gap-1 border-t border-subtle px-3 py-3">
+          <button onClick={() => navigate('persona')} aria-current={activeTab === 'persona' ? 'page' : undefined} className="studio-nav flex-1">
+            <span className="grid h-6 w-6 place-items-center rounded-full bg-accent-soft text-xs text-accent">A</span>
+            Anna <span className="text-[11px] text-muted">人设声线</span>
           </button>
+          <button onClick={onToggleTheme} title={isDarkMode ? '切换浅色画布' : '切换深色画布'} className="nav-tool">
+            {isDarkMode ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
+          <button onClick={onOpenSettings} title="核心参数与备份设置" className="nav-tool"><Settings size={16} /></button>
         </div>
       </div>
     </aside>

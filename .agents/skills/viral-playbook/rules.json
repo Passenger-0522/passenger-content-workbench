@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-06T00:00:00.000Z",
+  "hooks": [
+    {
+      "id": "wocao_shock",
+      "name": "卧槽体 / 高能冲击起手",
+      "weight": 40,
+      "template": "卧槽！{coreFinding}，{mechanism}",
+      "bestPlatforms": ["x", "douyin"],
+      "wins": 0,
+      "uses": 0
+    },
+    {
+      "id": "data_contrast",
+      "name": "数据算账 / 实测对比",
+      "weight": 35,
+      "template": "刚拿真实数据跑了一遍，{beforeMetric} 直接干到 {afterMetric}，{coreFinding}",
+      "bestPlatforms": ["x", "gzh", "bilibili", "youtube"],
+      "wins": 0,
+      "uses": 0
+    },
+    {
+      "id": "pitfall_recap",
+      "name": "真实踩坑 / 抄作业复盘",
+      "weight": 25,
+      "template": "实测踩了三个坑才跑通，{coreFinding}，把省下来的时间和成本直接拆给你看",
+      "bestPlatforms": ["xiaohongshu", "channels", "gzh"],
+      "wins": 0,
+      "uses": 0
+    }
+  ],
+  "spinoutPolicy": {
+    "minEngagementMultiplier": 2.5,
+    "minAbsoluteViews": 1000,
+    "targetFormats": ["long_article", "gzh", "xiaohongshu", "video"]
+  },
+  "evolutionLog": []
+}

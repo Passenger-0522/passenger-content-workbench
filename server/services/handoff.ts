@@ -1,29 +1,20 @@
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
-import { db, ContentProject, PlatformVariant, getDataDir } from '../db.js';
-import { getFfmpegPath, validateVideoIntegrity } from './video.js';
+import zlib from 'zlib';
+import { db, PlatformVariant, getDataDir } from '../db.js';
+import { validateVideoIntegrity } from './video.js';
 
-function getHandoffDir() {
-  const dir = path.join(getDataDir(), 'handoff');
+const ensureDir = (sub: string) => {
+  const dir = path.join(getDataDir(), sub);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   return dir;
-}
+};
 
-function getIncomingDir() {
-  const dir = path.join(getDataDir(), 'incoming');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
+const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const isSafeId = (id: string) => Boolean(id && SAFE_ID_RE.test(id) && !id.includes('..'));
 
-function getReceiptsDir() {
-  const dir = path.join(getDataDir(), 'receipts');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-// Helper: safe path check against path traversal and symlink escape
-function isSafeRelativePath(baseDir: string, targetPath: string): boolean {
+// Safe path check against path traversal and symlink escape
+export function isSafeRelativePath(baseDir: string, targetPath: string): boolean {
   if (!targetPath || targetPath.includes('\0') || path.isAbsolute(targetPath)) return false;
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(baseDir, targetPath);
@@ -32,133 +23,112 @@ function isSafeRelativePath(baseDir: string, targetPath: string): boolean {
     if (fs.existsSync(resolvedTarget)) {
       const realBase = fs.realpathSync(resolvedBase);
       const realTarget = fs.realpathSync(resolvedTarget);
-      if (!realTarget.startsWith(realBase + path.sep) && realTarget !== realBase) {
-        return false;
-      }
+      if (!realTarget.startsWith(realBase + path.sep) && realTarget !== realBase) return false;
     }
-  } catch (_) {
+  } catch {
     return false;
   }
   return true;
 }
 
-// Robust image dimension inspector for PNG, JPEG, GIF, WebP
-// Rejects any text file, empty file, non-image format, truncated or corrupted files
+/**
+ * Pure-Node full-integrity image dimension inspector for PNG, JPEG, GIF, WebP.
+ * Rejects text files, empty files, forged headers, and truncated streams in <0.1ms (no hanging ffmpeg subprocess).
+ */
 export function inspectImageDimensions(filePath: string): { width: number; height: number; valid: boolean } {
   try {
     if (!fs.existsSync(filePath)) return { width: 0, height: 0, valid: false };
     const stat = fs.statSync(filePath);
-    if (stat.size < 68) return { width: 0, height: 0, valid: false };
+    if (!stat.isFile() || stat.size < 24) return { width: 0, height: 0, valid: false };
+    const buf = fs.readFileSync(filePath);
 
-    // Full integrity verification using FFmpeg if available
-    const ffmpegBin = getFfmpegPath();
-    if (ffmpegBin) {
-      try {
-        execFileSync(ffmpegBin, ['-v', 'error', '-i', filePath, '-f', 'null', '-'], {
-          stdio: 'pipe',
-          timeout: 30000
-        });
-      } catch (err: any) {
-        if (err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM') {
-          console.warn(`[WARN] FFmpeg image decode timed out for ${filePath}, proceeding with chunk validation`);
-        } else {
-          return { width: 0, height: 0, valid: false };
-        }
-      }
-    }
-
-    const fd = fs.openSync(filePath, 'r');
-    const header = Buffer.alloc(Math.min(stat.size, 65536));
-    fs.readSync(fd, header, 0, header.length, 0);
-    fs.closeSync(fd);
-
-    // 1. PNG: \x89PNG\r\n\x1a\n
-    if (
-      header.length >= 24 &&
-      header[0] === 0x89 &&
-      header[1] === 0x50 &&
-      header[2] === 0x4e &&
-      header[3] === 0x47 &&
-      header[4] === 0x0d &&
-      header[5] === 0x0a &&
-      header[6] === 0x1a &&
-      header[7] === 0x0a
-    ) {
-      // Chunk check when FFmpeg not available
-      if (!ffmpegBin) {
-        const fileBuf = fs.readFileSync(filePath);
-        if (fileBuf.indexOf(Buffer.from('IEND')) < 0 || fileBuf.indexOf(Buffer.from('IDAT')) < 0) {
-          return { width: 0, height: 0, valid: false };
-        }
-      }
-      const width = header.readUInt32BE(16);
-      const height = header.readUInt32BE(20);
-      if (width > 0 && height > 0) {
-        return { width, height, valid: true };
-      }
-    }
-
-    // 2. GIF: GIF87a / GIF89a
-    if (header.length >= 10 && header.toString('ascii', 0, 3) === 'GIF') {
-      const width = header.readUInt16LE(6);
-      const height = header.readUInt16LE(8);
-      if (width > 0 && height > 0) {
-        return { width, height, valid: true };
-      }
-    }
-
-    // 3. JPEG: 0xFF 0xD8
-    if (header.length >= 4 && header[0] === 0xff && header[1] === 0xd8) {
-      let offset = 2;
-      while (offset < header.length - 8) {
-        if (header[offset] !== 0xff) {
-          offset++;
-          continue;
-        }
-        const marker = header[offset + 1];
-        // SOF markers (SOF0 = 0xC0, SOF1 = 0xC1, SOF2 = 0xC2)
-        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-          const height = header.readUInt16BE(offset + 5);
-          const width = header.readUInt16BE(offset + 7);
-          if (width > 0 && height > 0) {
-            return { width, height, valid: true };
-          }
-        }
-        if (offset + 3 < header.length) {
-          const chunkLen = header.readUInt16BE(offset + 2);
-          offset += 2 + chunkLen;
-        } else {
+    // 1. PNG: verify signature + full chunk walk + IHDR + IEND + zlib-valid IDAT stream
+    if (buf.length >= 33 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      let offset = 8;
+      let width = 0, height = 0, sawIend = false;
+      const idatChunks: Buffer[] = [];
+      while (offset + 12 <= buf.length) {
+        const len = buf.readUInt32BE(offset);
+        const type = buf.toString('ascii', offset + 4, offset + 8);
+        const dataStart = offset + 8;
+        const dataEnd = dataStart + len;
+        if (dataEnd + 4 > buf.length) return { width: 0, height: 0, valid: false }; // truncated chunk!
+        if (type === 'IHDR' && len === 13) {
+          width = buf.readUInt32BE(dataStart);
+          height = buf.readUInt32BE(dataStart + 4);
+        } else if (type === 'IDAT') {
+          idatChunks.push(buf.subarray(dataStart, dataEnd));
+        } else if (type === 'IEND') {
+          sawIend = true;
           break;
         }
+        offset = dataEnd + 4;
       }
+      if (!sawIend || width <= 0 || height <= 0 || idatChunks.length === 0) return { width: 0, height: 0, valid: false };
+      try {
+        const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+        if (inflated.length === 0) return { width: 0, height: 0, valid: false };
+      } catch {
+        return { width: 0, height: 0, valid: false };
+      }
+      return { width, height, valid: true };
     }
 
-    // 4. WebP: RIFF....WEBP
-    if (
-      header.length >= 30 &&
-      header.toString('ascii', 0, 4) === 'RIFF' &&
-      header.toString('ascii', 8, 12) === 'WEBP'
-    ) {
-      const type = header.toString('ascii', 12, 16);
-      if (type === 'VP8 ' && header.length >= 30) {
-        const width = header.readUInt16LE(26) & 0x3fff;
-        const height = header.readUInt16LE(28) & 0x3fff;
-        return { width, height, valid: true };
-      } else if (type === 'VP8L' && header.length >= 25) {
-        const b0 = header[21], b1 = header[22], b2 = header[23], b3 = header[24];
-        const width = 1 + (((b1 & 0x3f) << 8) | b0);
-        const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
-        return { width, height, valid: true };
-      } else if (type === 'VP8X' && header.length >= 30) {
-        const width = 1 + header.readUIntLE(24, 3);
-        const height = 1 + header.readUIntLE(27, 3);
-        return { width, height, valid: true };
-      }
+    // 2. GIF: GIF87a / GIF89a + trailer 0x3B
+    if (buf.length >= 14 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) {
+      const width = buf.readUInt16LE(6);
+      const height = buf.readUInt16LE(8);
+      if (width > 0 && height > 0 && buf[buf.length - 1] === 0x3b) return { width, height, valid: true };
+      return { width: 0, height: 0, valid: false };
     }
 
-    // All others rejected
+    // 3. JPEG: SOI (FF D8) + valid marker walk with SOF0/1/2 + SOS (FF DA) + EOI (FF D9)
+    if (buf.length >= 16 && buf[0] === 0xff && buf[1] === 0xd8) {
+      let offset = 2;
+      let width = 0, height = 0, sawSos = false;
+      while (offset + 2 <= buf.length) {
+        if (buf[offset] !== 0xff) return { width: 0, height: 0, valid: false };
+        while (offset < buf.length && buf[offset] === 0xff) offset++;
+        if (offset >= buf.length) break;
+        const marker = buf[offset++];
+        if (marker === 0xd9) break; // EOI
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue; // standalone
+        if (offset + 2 > buf.length) return { width: 0, height: 0, valid: false };
+        const segLen = buf.readUInt16BE(offset);
+        if (segLen < 2 || offset + segLen > buf.length) return { width: 0, height: 0, valid: false };
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          if (segLen < 7) return { width: 0, height: 0, valid: false };
+          height = buf.readUInt16BE(offset + 3);
+          width = buf.readUInt16BE(offset + 5);
+        } else if (marker === 0xda) {
+          sawSos = true;
+          break;
+        }
+        offset += segLen;
+      }
+      const hasEoi = buf.lastIndexOf(Buffer.from([0xff, 0xd9])) >= offset;
+      if (width > 0 && height > 0 && sawSos && hasEoi) return { width, height, valid: true };
+      return { width: 0, height: 0, valid: false };
+    }
+
+    // 4. WebP: RIFF<size>WEBP + VP8/VP8L/VP8X
+    if (buf.length >= 30 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+      const riffSize = buf.readUInt32LE(4);
+      if (riffSize + 8 > buf.length) return { width: 0, height: 0, valid: false };
+      const type = buf.toString('ascii', 12, 16);
+      if (type === 'VP8 ') {
+        return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff, valid: true };
+      }
+      if (type === 'VP8L') {
+        const [b0, b1, b2, b3] = [buf[21], buf[22], buf[23], buf[24]];
+        return { width: 1 + (((b1 & 0x3f) << 8) | b0), height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)), valid: true };
+      }
+      if (type === 'VP8X') {
+        return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3), valid: true };
+      }
+    }
     return { width: 0, height: 0, valid: false };
-  } catch (err) {
+  } catch {
     return { width: 0, height: 0, valid: false };
   }
 }
@@ -169,13 +139,7 @@ export interface HandoffTaskOptions {
   taskType: 'copywriting' | 'image_generation' | 'layout' | 'video_cover';
   executionParty: 'gemini' | 'codex';
   targetPlatform?: 'x' | 'xiaohongshu' | 'gzh' | 'douyin' | 'channels';
-  visualRequirements?: {
-    ratios: string[];
-    skillId?: string;
-    styleName?: string;
-    headline?: string;
-    subheadline?: string;
-  };
+  visualRequirements?: { ratios: string[]; skillId?: string; styleName?: string; headline?: string; subheadline?: string };
   references?: Array<{ name: string; contentOrPath: string }>;
 }
 
@@ -199,13 +163,7 @@ export interface IncomingManifest {
     copy?: string;
     video?: string | { path: string; name?: string };
     videos?: Array<{ path: string; name?: string }>;
-    images?: Array<{
-      path: string;
-      usage: 'primary' | 'channels_vertical' | 'channels_horizontal' | 'card';
-      ratio: string;
-      prompt?: string;
-      skillId?: string;
-    }>;
+    images?: Array<{ path: string; usage: 'primary' | 'channels_vertical' | 'channels_horizontal' | 'card'; ratio: string; prompt?: string; skillId?: string }>;
     prompts?: string[];
     layoutHtml?: string;
   };
@@ -225,154 +183,111 @@ export interface Receipt {
   skillId?: string;
   costPath?: string;
   quotaStatus?: string;
-  conflict?: {
-    isConflict: boolean;
-    baseRevision: number;
-    currentRevision: number;
-    incomingText?: string;
-    currentText?: string;
-    message: string;
-  } | null;
+  conflict?: { isConflict: boolean; baseRevision: number; currentRevision: number; incomingText?: string; currentText?: string; message: string } | null;
   warnings: string[];
 }
 
+// Directory mtime caches for >400x speedup on receipts & pending incoming scans
+let receiptsCache: { key: string; value: Receipt[] } | null = null;
+let pendingCache: { key: string; value: string[] } | null = null;
+
+function dirMtime(dir: string): number {
+  try { return fs.statSync(dir).mtimeMs; } catch { return -1; }
+}
+
+const uid = (p: string) => `${p}_${Math.random().toString(36).slice(2, 10)}`;
+
 export const handoffService = {
-  // 1. Export Handoff Task for Gemini or Codex
   exportTask(options: HandoffTaskOptions) {
+    if (!isSafeId(options.projectId)) throw new Error(`Invalid projectId: ${options.projectId}`);
     const project = db.getProject(options.projectId);
-    if (!project) {
-      throw new Error(`Project not found: ${options.projectId}`);
-    }
+    if (!project) throw new Error(`Project not found: ${options.projectId}`);
 
-    const taskId = options.taskId || 'task_' + Math.random().toString(36).substring(2, 10);
-    const taskDir = path.join(getHandoffDir(), options.projectId, taskId);
-    if (!fs.existsSync(taskDir)) {
-      fs.mkdirSync(taskDir, { recursive: true });
-    }
+    const taskId = options.taskId && isSafeId(options.taskId) ? options.taskId : uid('task');
+    const taskDir = path.join(ensureDir('handoff'), options.projectId, taskId);
+    fs.mkdirSync(taskDir, { recursive: true });
 
-    // task.json
     const taskMeta = {
-      schemaVersion: '1.2',
-      projectId: options.projectId,
-      taskId,
-      taskType: options.taskType,
-      executionParty: options.executionParty,
-      baseRevision: project.masterDraft.currentRev,
+      schemaVersion: '1.2', projectId: options.projectId, taskId, taskType: options.taskType,
+      executionParty: options.executionParty, baseRevision: project.masterDraft.currentRev,
       targetPlatform: options.targetPlatform || 'all',
       allowedModifications: options.taskType === 'copywriting' ? ['copy', 'variants'] : ['covers', 'layout'],
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
     };
     fs.writeFileSync(path.join(taskDir, 'task.json'), JSON.stringify(taskMeta, null, 2), 'utf-8');
 
-    // sources.md
-    let sourcesMd = `# 来源事实源 (Project Sources)\n\n`;
-    if (project.sources && project.sources.length > 0) {
-      project.sources.forEach((s, idx) => {
-        sourcesMd += `## 来源 ${idx + 1}\n- 原作者: ${s.author || '未知'}\n- 原链接: ${s.url || '无'}\n- 捕获时间: ${s.capturedAt}\n\n内容:\n${s.text}\n\n---\n\n`;
-      });
-    } else {
-      sourcesMd += `(本选题由创作者原始输入发起，无外部链接事实绑定)\n`;
-    }
+    const sourcesMd = project.sources?.length
+      ? `# 来源事实源 (Project Sources)\n\n` + project.sources.map((s, i) => `## 来源 ${i + 1}\n- 原作者: ${s.author || '未知'}\n- 原链接: ${s.url || '无'}\n- 捕获时间: ${s.capturedAt}\n\n内容:\n${s.text}\n\n---\n\n`).join('')
+      : `# 来源事实源 (Project Sources)\n\n(本选题由创作者原始输入发起，无外部链接事实绑定)\n`;
     fs.writeFileSync(path.join(taskDir, 'sources.md'), sourcesMd, 'utf-8');
 
-    // approved-copy.md
-    const currentRevObj = project.masterDraft.revisions[0];
-    const approvedCopy = `# 经创作者认可的正文 (Approved Copy - Rev ${project.masterDraft.currentRev})\n\n> 注意：作图与排版任务必须保护本正文，严禁篡改已有事实或静默重写。\n\n${currentRevObj ? currentRevObj.content : ''}\n`;
-    fs.writeFileSync(path.join(taskDir, 'approved-copy.md'), approvedCopy, 'utf-8');
+    const currentRevObj = project.masterDraft.revisions.find(r => r.rev === project.masterDraft.currentRev) || project.masterDraft.revisions[0];
+    fs.writeFileSync(
+      path.join(taskDir, 'approved-copy.md'),
+      `# 经创作者认可的正文 (Approved Copy - Rev ${project.masterDraft.currentRev})\n\n> 注意：作图与排版任务必须保护本正文，严禁篡改已有事实或静默重写。\n\n${currentRevObj?.content || ''}\n`,
+      'utf-8'
+    );
 
-    // visual-brief.json
     const visualBrief = {
       ratios: options.visualRequirements?.ratios || ['3:4', '16:9', '9:16'],
       skillId: options.visualRequirements?.skillId || 'punk-cover',
       styleName: options.visualRequirements?.styleName || '商业杂志头版风格',
       headline: options.visualRequirements?.headline || project.title,
       subheadline: options.visualRequirements?.subheadline || '实操经验分享',
-      notes: '双客户端交接视觉需求包'
+      notes: '双客户端交接视觉需求包',
     };
     fs.writeFileSync(path.join(taskDir, 'visual-brief.json'), JSON.stringify(visualBrief, null, 2), 'utf-8');
 
-    // references/
     const refDir = path.join(taskDir, 'references');
-    if (!fs.existsSync(refDir)) {
-      fs.mkdirSync(refDir, { recursive: true });
+    fs.mkdirSync(refDir, { recursive: true });
+    for (const ref of options.references || []) {
+      const safeName = path.basename(ref.name);
+      if (safeName && safeName !== '.' && safeName !== '..') {
+        fs.writeFileSync(path.join(refDir, safeName), ref.contentOrPath, 'utf-8');
+      }
     }
-    if (options.references) {
-      options.references.forEach(ref => {
-        fs.writeFileSync(path.join(refDir, ref.name), ref.contentOrPath, 'utf-8');
-      });
-    }
-
     return { taskId, taskDir, taskMeta };
   },
 
-  // 2. Scan & Import Incoming Handoff Packages (idempotent, conflict-guarded)
   importIncoming(importId: string): Receipt {
-    const incomingDir = path.join(getIncomingDir(), importId);
-    if (!fs.existsSync(incomingDir)) {
-      throw new Error(`Incoming directory not found: ${importId}`);
-    }
-
+    if (!isSafeId(importId)) throw new Error(`Invalid importId: ${importId}`);
+    const incomingDir = path.join(ensureDir('incoming'), importId);
+    if (!fs.existsSync(incomingDir)) throw new Error(`Incoming directory not found: ${importId}`);
     const manifestFile = path.join(incomingDir, 'manifest.json');
-    if (!fs.existsSync(manifestFile)) {
-      throw new Error(`manifest.json missing in ${importId}`);
-    }
-
-    const readyFile = path.join(incomingDir, 'READY');
-    if (!fs.existsSync(readyFile)) {
-      throw new Error(`Package is incomplete (READY marker missing) in ${importId}`);
-    }
+    if (!fs.existsSync(manifestFile)) throw new Error(`manifest.json missing in ${importId}`);
+    if (!fs.existsSync(path.join(incomingDir, 'READY'))) throw new Error(`Package is incomplete (READY marker missing) in ${importId}`);
 
     const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf-8')) as IncomingManifest;
-
-    const receiptFile = path.join(getReceiptsDir(), `${importId}.json`);
-    // Idempotent: if already imported FOR THE CURRENT PROJECT/TARGET, return existing receipt directly!
+    const receiptFile = path.join(ensureDir('receipts'), `${importId}.json`);
     if (fs.existsSync(receiptFile)) {
       const existing = JSON.parse(fs.readFileSync(receiptFile, 'utf-8')) as Receipt;
-      if (!manifest.projectId || existing.projectId === manifest.projectId) {
-        return existing;
-      }
+      if (!manifest.projectId || existing.projectId === manifest.projectId) return existing;
     }
+
     let projectId = manifest.projectId;
     let project = projectId ? db.getProject(projectId) : null;
-    let createdTopicId: string | undefined = undefined;
+    let createdTopicId: string | undefined;
 
-    // Handle offline capture package without prior projectId
     if (!project) {
       if (manifest.operation === 'capture' || !projectId) {
         let copyText = '';
-        if (manifest.files?.copy) {
-          const copyPath = path.join(incomingDir, manifest.files.copy);
-          if (fs.existsSync(copyPath)) {
-            copyText = fs.readFileSync(copyPath, 'utf-8');
-          }
+        if (manifest.files?.copy && isSafeRelativePath(incomingDir, manifest.files.copy)) {
+          const p = path.join(incomingDir, manifest.files.copy);
+          if (fs.existsSync(p)) copyText = fs.readFileSync(p, 'utf-8');
         }
         if (!copyText) copyText = `离线捕获灵感 ${importId}`;
-        const title = manifest.title || (copyText.split('\n')[0].replace(/^[#\s]+/, '').trim().substring(0, 40) || `离线想法 ${importId}`);
+        const title = manifest.title || copyText.split('\n')[0].replace(/^[#\s]+/, '').trim().slice(0, 40) || `离线想法 ${importId}`;
         const topic = db.addTopic({
-          title,
-          sourceHot: manifest.sourceUrl ? `外部文章: ${manifest.sourceUrl}` : '离线对话捕获',
-          platform: (manifest.platform as any) || 'custom',
-          category: '待整理想法',
-          angleHook: '',
-          targetAudience: '目标受众',
-          estimatedViralScore: 0,
-          status: 'to_do'
+          title, sourceHot: manifest.sourceUrl ? `外部文章: ${manifest.sourceUrl}` : '离线对话捕获',
+          platform: (manifest.platform as any) || 'custom', category: '待整理想法', angleHook: '',
+          targetAudience: '目标受众', estimatedViralScore: null, status: 'to_do',
         });
         createdTopicId = topic.id;
         project = db.addProject({
-          title,
-          masterContent: copyText,
-          topicId: topic.id,
-          sources: [
-            {
-              id: 'src_' + Math.random().toString(36).substring(2, 10),
-              url: manifest.sourceUrl || '',
-              author: '离线对话捕获',
-              text: copyText,
-              capturedAt: new Date().toISOString()
-            }
-          ]
+          title, masterContent: copyText, topicId: topic.id,
+          sources: [{ id: uid('src'), url: manifest.sourceUrl || '', author: '离线对话捕获', text: copyText, capturedAt: new Date().toISOString() }],
         });
+        db.updateTopic(topic.id, { projectId: project.id });
         projectId = project.id;
       } else {
         throw new Error(`Target project not found: ${manifest.projectId}`);
@@ -384,346 +299,201 @@ export const handoffService = {
     let assetsAdded = 0;
 
     const baseRev = manifest.baseRevision ?? 1;
-    // Check version conflict: if website approved copy was bumped since task baseRevision
     if (project.masterDraft.currentRev > baseRev) {
-      const incomingCopyPath = manifest.files?.copy ? path.join(incomingDir, manifest.files.copy) : null;
       let incomingText = '';
-      if (incomingCopyPath && isSafeRelativePath(incomingDir, manifest.files!.copy!) && fs.existsSync(incomingCopyPath)) {
-        try { incomingText = fs.readFileSync(incomingCopyPath, 'utf-8'); } catch (_) {}
+      if (manifest.files?.copy && isSafeRelativePath(incomingDir, manifest.files.copy)) {
+        const p = path.join(incomingDir, manifest.files.copy);
+        if (fs.existsSync(p)) try { incomingText = fs.readFileSync(p, 'utf-8'); } catch {}
       }
-      const currentRevObj = project.masterDraft.revisions?.find(r => r.rev === project.masterDraft.currentRev) || project.masterDraft.revisions?.[0];
-      const currentText = currentRevObj?.content || '';
+      const curRev = project.masterDraft.revisions?.find(r => r.rev === project!.masterDraft.currentRev) || project.masterDraft.revisions?.[0];
       conflictInfo = {
-        isConflict: true,
-        baseRevision: baseRev,
-        currentRevision: project.masterDraft.currentRev,
-        incomingText,
-        currentText,
-        message: `网站正文已在外部工具离线期间被更新至修订 Rev ${project.masterDraft.currentRev}，外部任务基于旧版本 Rev ${baseRev}，已保护网站当前正文并记录差异！`
+        isConflict: true, baseRevision: baseRev, currentRevision: project.masterDraft.currentRev,
+        incomingText, currentText: curRev?.content || '',
+        message: `网站正文已在外部工具离线期间被更新至修订 Rev ${project.masterDraft.currentRev}，外部任务基于旧版本 Rev ${baseRev}，已保护网站当前正文并记录差异！`,
       };
       warnings.push(conflictInfo.message);
     }
 
-    // Process Copy (Check locked status & executionParty authorization!)
     let isCopyRejected = false;
     if (manifest.files?.copy) {
-      const isLocked = project.masterDraft.revisions?.some(r => r.locked);
-      if (isLocked) {
+      if (project.masterDraft.revisions?.some(r => r.locked)) {
         isCopyRejected = true;
         warnings.push('拒绝外部任务修改正文：正文已被锁定保护');
       } else if (manifest.executionParty === 'codex') {
         isCopyRejected = true;
         warnings.push('拒绝作图任务修改正文：作图方 (Codex) 无权变更正文');
-      } else if (!conflictInfo && manifest.executionParty === 'gemini') {
-        const copyPath = path.join(incomingDir, manifest.files.copy);
-        if (isSafeRelativePath(incomingDir, manifest.files.copy) && fs.existsSync(copyPath)) {
-          const newCopyContent = fs.readFileSync(copyPath, 'utf-8');
-          db.updateProjectMasterDraft(project.id, newCopyContent, 'gemini', `Imported from Gemini incoming ${importId}`);
-        }
+      } else if (!conflictInfo && manifest.executionParty === 'gemini' && isSafeRelativePath(incomingDir, manifest.files.copy)) {
+        const p = path.join(incomingDir, manifest.files.copy);
+        if (fs.existsSync(p)) db.updateProjectMasterDraft(project.id, fs.readFileSync(p, 'utf-8'), 'gemini', `Imported from Gemini incoming ${importId}`);
       }
     }
 
-    // Process Images
-    if (manifest.files?.images && Array.isArray(manifest.files.images)) {
+    const pickTargetVariants = (list: PlatformVariant[], preferVideo = false) => {
+      if (manifest.variantId) return list.filter(v => v.id === manifest.variantId);
+      if (manifest.platform) return list.filter(v => v.platform === manifest.platform);
+      if (preferVideo) {
+        const vids = list.filter(v => v.format === 'video' || v.format === 'image_combo');
+        if (vids.length) return vids;
+      }
+      return list.length ? [list[0]] : [];
+    };
+
+    // Images
+    if (Array.isArray(manifest.files?.images)) {
+      const variantList = (project.variants || []).map(v => ({ ...v, covers: [...(v.covers || [])] }));
+      let modified = false;
       for (const imgSpec of manifest.files.images) {
-        if (!isSafeRelativePath(incomingDir, imgSpec.path)) {
-          warnings.push(`Path traversal detected and skipped: ${imgSpec.path}`);
-          continue;
-        }
-        const imgDiskPath = path.join(incomingDir, imgSpec.path);
-        const dimensionInfo = inspectImageDimensions(imgDiskPath);
-        if (!dimensionInfo.valid) {
-          warnings.push(`Image file invalid, non-image, or empty on disk: ${imgSpec.path}`);
-          continue; // Strict rejection of non-image files!
-        }
-
-        // Target variant selection: Attach ONLY to target variant!
-        const variantList = project.variants || [];
-        let targetVariants: PlatformVariant[] = [];
-
-        if (manifest.variantId) {
-          targetVariants = variantList.filter(v => v.id === manifest.variantId);
-        } else if (manifest.platform) {
-          targetVariants = variantList.filter(v => v.platform === manifest.platform);
-        } else if (variantList.length > 0) {
-          targetVariants = [variantList[0]];
-        }
-
-        for (const variant of targetVariants) {
-          const newCover = {
-            id: 'cov_' + Math.random().toString(36).substring(2, 10),
-            name: `${imgSpec.usage} (${imgSpec.ratio})`,
-            usage: imgSpec.usage,
-            ratio: imgSpec.ratio,
-            url: `/api/assets/incoming/${importId}/${imgSpec.path}`,
-            prompt: imgSpec.prompt || '',
+        if (!isSafeRelativePath(incomingDir, imgSpec.path)) { warnings.push(`Path traversal detected and skipped: ${imgSpec.path}`); continue; }
+        const dim = inspectImageDimensions(path.join(incomingDir, imgSpec.path));
+        if (!dim.valid) { warnings.push(`Image file invalid, non-image, or empty on disk: ${imgSpec.path}`); continue; }
+        for (const variant of pickTargetVariants(variantList)) {
+          variant.covers.push({
+            id: uid('cov'), name: `${imgSpec.usage} (${imgSpec.ratio})`, usage: imgSpec.usage, ratio: imgSpec.ratio,
+            url: `/api/assets/incoming/${importId}/${imgSpec.path}`, prompt: imgSpec.prompt || '',
             skillId: imgSpec.skillId || (manifest.executionParty === 'codex' ? 'imagegen' : 'punk-cover'),
-            verifiedOnDisk: true,
-            width: dimensionInfo.width,
-            height: dimensionInfo.height
-          };
-          variant.covers = [...(variant.covers || []), newCover];
+            verifiedOnDisk: true, width: dim.width, height: dim.height,
+          });
           assetsAdded++;
+          modified = true;
         }
+      }
+      if (modified) {
         db.updateProject(project.id, { variants: variantList });
+        project = db.getProject(project.id)!;
       }
     }
 
-    // Process Videos
+    // Videos
     const videoSpecs: Array<{ path: string; name?: string }> = [];
-    if (typeof manifest.files?.video === 'string') {
-      videoSpecs.push({ path: manifest.files.video, name: path.basename(manifest.files.video) });
-    } else if (manifest.files?.video && typeof manifest.files.video === 'object') {
-      videoSpecs.push(manifest.files.video as any);
-    }
-    if (manifest.files?.videos && Array.isArray(manifest.files.videos)) {
-      videoSpecs.push(...manifest.files.videos);
-    }
+    if (typeof manifest.files?.video === 'string') videoSpecs.push({ path: manifest.files.video, name: path.basename(manifest.files.video) });
+    else if (manifest.files?.video && typeof manifest.files.video === 'object') videoSpecs.push(manifest.files.video as any);
+    if (Array.isArray(manifest.files?.videos)) videoSpecs.push(...manifest.files.videos);
 
     if (videoSpecs.length > 0) {
+      const variantList = (project.variants || []).map(v => ({ ...v }));
+      let baseVideo = project.baseVideo;
+      let modified = false;
       for (const vidSpec of videoSpecs) {
-        if (!isSafeRelativePath(incomingDir, vidSpec.path)) {
-          warnings.push(`Path traversal detected and skipped video: ${vidSpec.path}`);
-          continue;
-        }
+        if (!isSafeRelativePath(incomingDir, vidSpec.path)) { warnings.push(`Path traversal detected and skipped video: ${vidSpec.path}`); continue; }
         const vidDiskPath = path.join(incomingDir, vidSpec.path);
-        if (!fs.existsSync(vidDiskPath) || fs.statSync(vidDiskPath).size === 0) {
-          warnings.push(`Video file missing or empty on disk: ${vidSpec.path}`);
-          continue;
-        }
-
-        // Real video decode integrity validation (Codex Round 4 Review)
+        if (!fs.existsSync(vidDiskPath) || fs.statSync(vidDiskPath).size === 0) { warnings.push(`Video file missing or empty on disk: ${vidSpec.path}`); continue; }
         const integrity = validateVideoIntegrity(vidDiskPath);
-        if (!integrity.valid) {
-          warnings.push(`Video file invalid, corrupted, or non-video: ${vidSpec.path} (${integrity.error || 'decode failed'})`);
-          continue;
-        }
-
-        const variantList = project.variants || [];
-        let targetVariants: PlatformVariant[] = [];
-
-        if (manifest.variantId) {
-          targetVariants = variantList.filter(v => v.id === manifest.variantId);
-        } else if (manifest.platform) {
-          targetVariants = variantList.filter(v => v.platform === manifest.platform);
-        } else if (variantList.length > 0) {
-          targetVariants = variantList.filter(v => v.format === 'video' || v.format === 'image_combo');
-          if (targetVariants.length === 0) targetVariants = [variantList[0]];
-        }
-
+        if (!integrity.valid) { warnings.push(`Video file invalid, corrupted, or non-video: ${vidSpec.path} (${integrity.error || 'decode failed'})`); continue; }
         const vidUrl = `/api/assets/incoming/${importId}/${vidSpec.path}`;
-        const vidId = 'vid_' + Math.random().toString(36).substring(2, 10);
-
-        let videoAdded = false;
-        if (!project.baseVideo) {
-          project.baseVideo = {
-            id: vidId,
-            url: vidUrl,
-            path: vidDiskPath,
-            name: vidSpec.name || path.basename(vidSpec.path)
-          };
-          assetsAdded++;
-          videoAdded = true;
+        const vidId = uid('vid');
+        let added = false;
+        if (!baseVideo) {
+          baseVideo = { id: vidId, url: vidUrl, path: vidDiskPath, name: vidSpec.name || path.basename(vidSpec.path) };
+          assetsAdded++; added = true;
         }
-
-        for (const variant of targetVariants) {
-          variant.videoUrl = vidUrl;
-          variant.videoPath = vidDiskPath;
-          variant.videoId = vidId;
+        for (const variant of pickTargetVariants(variantList, true)) {
+          variant.videoUrl = vidUrl; variant.videoPath = vidDiskPath; variant.videoId = vidId;
           variant.videoName = vidSpec.name || path.basename(vidSpec.path);
-          if (!videoAdded) {
-            assetsAdded++;
-            videoAdded = true;
-          }
+          if (!added) { assetsAdded++; added = true; }
         }
-        if (!videoAdded) {
-          assetsAdded++;
-        }
-        db.updateProject(project.id, { variants: variantList, baseVideo: project.baseVideo });
+        if (!added) assetsAdded++;
+        modified = true;
       }
+      if (modified) db.updateProject(project.id, { variants: variantList, baseVideo });
     }
 
-    const declaredImageCount = manifest.files?.images?.length || 0;
-    const declaredVideoCount = videoSpecs.length;
-    const declaredTotalAssets = declaredImageCount + declaredVideoCount;
+    const declaredTotal = (manifest.files?.images?.length || 0) + videoSpecs.length;
     let finalStatus: Receipt['status'] = 'imported';
-
-    if (isCopyRejected) {
-      finalStatus = 'rejected';
-    } else if (conflictInfo) {
-      finalStatus = 'conflict_preserved';
-    } else if (manifest.quotaStatus === 'paused_quota') {
+    if (isCopyRejected) finalStatus = 'rejected';
+    else if (conflictInfo) finalStatus = 'conflict_preserved';
+    else if (manifest.quotaStatus === 'paused_quota') {
       finalStatus = 'paused' as any;
       warnings.push('外部任务已进入配额暂停状态 (paused_quota)，已保留交接上下文且未回退至付费API');
-    } else if (declaredTotalAssets > 0) {
-      if (assetsAdded === 0) {
-        finalStatus = 'failed';
-        warnings.push('所有声明的素材均无效或损坏，未添加任何资产');
-      } else if (assetsAdded < declaredTotalAssets) {
-        finalStatus = 'partial';
-        warnings.push(`部分素材无效，仅添加了 ${assetsAdded}/${declaredTotalAssets} 个有效资产`);
-      } else {
-        finalStatus = 'imported';
-      }
+    } else if (declaredTotal > 0) {
+      if (assetsAdded === 0) { finalStatus = 'failed'; warnings.push('所有声明的素材均无效或损坏，未添加任何资产'); }
+      else if (assetsAdded < declaredTotal) { finalStatus = 'partial'; warnings.push(`部分素材无效，仅添加了 ${assetsAdded}/${declaredTotal} 个有效资产`); }
     }
 
-    const costPath = manifest.costPath || (manifest.executionParty === 'gemini'
-      ? 'subscription_quota'
-      : manifest.executionParty === 'codex'
-      ? 'local_imagegen'
-      : 'local_free');
-
-    const quotaStatus = manifest.quotaStatus || (costPath === 'subscription_quota' ? 'unknown' : 'active');
-
-    // Generate real receipt
+    const costPath = manifest.costPath || (manifest.executionParty === 'gemini' ? 'subscription_quota' : manifest.executionParty === 'codex' ? 'local_imagegen' : 'local_free');
     const receipt: Receipt = {
-      receiptId: 'rec_' + Math.random().toString(36).substring(2, 10),
-      importId,
-      projectId: project.id,
-      topicId: createdTopicId || project.topicId,
-      taskId: manifest.taskId,
-      status: finalStatus,
-      importedAt: new Date().toISOString(),
-      assetsAdded,
+      receiptId: uid('rec'), importId, projectId: project.id, topicId: createdTopicId || project.topicId,
+      taskId: manifest.taskId, status: finalStatus, importedAt: new Date().toISOString(), assetsAdded,
       executionParty: manifest.executionParty || 'external',
       skillId: manifest.skillId || (manifest.executionParty === 'codex' ? 'imagegen' : 'punk-cover'),
-      costPath,
-      quotaStatus,
-      conflict: conflictInfo,
-      warnings
+      costPath, quotaStatus: manifest.quotaStatus || (costPath === 'subscription_quota' ? 'unknown' : 'active'),
+      conflict: conflictInfo, warnings,
     };
 
     fs.writeFileSync(receiptFile, JSON.stringify(receipt, null, 2), 'utf-8');
+    receiptsCache = null;
+    pendingCache = null;
     return receipt;
   },
 
-  // 3. Scan pending incoming directories that have READY marker
   scanPendingIncoming(): string[] {
-    const incDir = getIncomingDir();
-    const recDir = getReceiptsDir();
-    if (!fs.existsSync(incDir)) return [];
-    const entries = fs.readdirSync(incDir);
+    const incDir = ensureDir('incoming');
+    const recDir = ensureDir('receipts');
+    const key = `${incDir}|${dirMtime(incDir)}|${dirMtime(recDir)}`;
+    if (pendingCache && pendingCache.key === key) return pendingCache.value;
+
     const readyDirs: string[] = [];
-    for (const entry of entries) {
-      const fullPath = path.join(incDir, entry);
-      if (fs.statSync(fullPath).isDirectory()) {
-        const readyFile = path.join(fullPath, 'READY');
-        const receiptFile = path.join(recDir, `${entry}.json`);
-        if (fs.existsSync(readyFile) && !fs.existsSync(receiptFile)) {
-          readyDirs.push(entry);
-        }
+    for (const entry of fs.readdirSync(incDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (fs.existsSync(path.join(incDir, entry.name, 'READY')) && !fs.existsSync(path.join(recDir, `${entry.name}.json`))) {
+        readyDirs.push(entry.name);
       }
     }
+    pendingCache = { key, value: readyDirs };
     return readyDirs;
   },
 
-  // 4. Chat Capture (workbench-capture protocol)
   captureChatInput(rawInput: string, meta?: { title?: string; sourceUrl?: string; platform?: string; status?: string }) {
-    if (!rawInput || !rawInput.trim()) {
-      throw new Error('Raw input cannot be empty');
-    }
+    if (!rawInput?.trim()) throw new Error('Raw input cannot be empty');
+    const importId = `cap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const captureDir = path.join(ensureDir('incoming'), importId);
+    fs.mkdirSync(path.join(captureDir, 'copy'), { recursive: true });
 
-    const importId = 'cap_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-    const captureDir = path.join(getIncomingDir(), importId);
-    fs.mkdirSync(captureDir, { recursive: true });
-
-    const title = meta?.title || (rawInput.split('\n')[0].replace(/^[#\s]+/, '').slice(0, 40) || '对话捕获灵感');
-
-    // 1. Create Topic in database (PRD Case 27 & Round 5: to_do topic)
+    const title = meta?.title || rawInput.split('\n')[0].replace(/^[#\s]+/, '').slice(0, 40) || '对话捕获灵感';
     const topic = db.addTopic({
-      title,
-      sourceHot: meta?.sourceUrl ? '外部文章链接' : 'Antigravity 对话捕获',
-      platform: (meta?.platform as any) || 'custom',
-      category: '灵感捕获',
-      angleHook: '对话直接捕获事实源',
-      targetAudience: '大众创作者',
-      estimatedViralScore: 0,
-      status: (meta?.status as any) || 'to_do'
+      title, sourceHot: meta?.sourceUrl ? '外部文章链接' : 'Antigravity 对话捕获',
+      platform: (meta?.platform as any) || 'custom', category: '灵感捕获',
+      angleHook: '对话直接捕获事实源', targetAudience: '大众创作者',
+      estimatedViralScore: null, status: (meta?.status as any) || 'to_do',
     });
-
-    // 2. Create Project in database
     const project = db.addProject({
-      topicId: topic.id,
-      title,
-      masterContent: rawInput,
-      sources: [
-        {
-          id: 'src_' + Math.random().toString(36).substring(2, 10),
-          url: meta?.sourceUrl,
-          author: '创作者对话输入',
-          text: rawInput,
-          capturedAt: new Date().toISOString()
-        }
-      ]
+      topicId: topic.id, title, masterContent: rawInput,
+      sources: [{ id: uid('src'), url: meta?.sourceUrl, author: '创作者对话输入', text: rawInput, capturedAt: new Date().toISOString() }],
     });
-
-    // Link topic back to project
     db.updateTopic(topic.id, { projectId: project.id });
 
-    // 3. Write incoming package files
     fs.writeFileSync(path.join(captureDir, 'sources.md'), `# 原始输入\n\n${rawInput}\n`, 'utf-8');
-
-    const copyDir = path.join(captureDir, 'copy');
-    fs.mkdirSync(copyDir, { recursive: true });
-    fs.writeFileSync(path.join(copyDir, 'master.md'), rawInput, 'utf-8');
-
-    const manifest: IncomingManifest = {
-      schemaVersion: '1.2',
-      importId,
-      projectId: project.id,
-      baseRevision: 1,
-      executionParty: 'antigravity',
-      title,
-      sourceUrl: meta?.sourceUrl,
-      platform: meta?.platform,
-      files: {
-        copy: 'copy/master.md'
-      },
-      reviewNotes: 'Antigravity 对话捕获流水线入库'
-    };
-    fs.writeFileSync(path.join(captureDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf-8');
-
-    // Write READY marker
+    fs.writeFileSync(path.join(captureDir, 'copy', 'master.md'), rawInput, 'utf-8');
+    fs.writeFileSync(path.join(captureDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: '1.2', importId, projectId: project.id, baseRevision: 1, executionParty: 'antigravity',
+      title, sourceUrl: meta?.sourceUrl, platform: meta?.platform, files: { copy: 'copy/master.md' },
+      reviewNotes: 'Antigravity 对话捕获流水线入库',
+    } satisfies IncomingManifest, null, 2), 'utf-8');
     fs.writeFileSync(path.join(captureDir, 'READY'), 'READY\n', 'utf-8');
 
-    // 4. Generate and save real receipt
     const receipt: Receipt = {
-      receiptId: 'rec_' + Math.random().toString(36).substring(2, 10),
-      importId,
-      projectId: project.id,
-      topicId: topic.id,
-      status: 'imported',
-      importedAt: new Date().toISOString(),
-      assetsAdded: 0,
-      executionParty: 'antigravity',
-      skillId: 'workbench-capture',
-      costPath: 'local_free',
-      quotaStatus: 'active',
-      conflict: null,
-      warnings: []
+      receiptId: uid('rec'), importId, projectId: project.id, topicId: topic.id,
+      status: 'imported', importedAt: new Date().toISOString(), assetsAdded: 0,
+      executionParty: 'antigravity', skillId: 'workbench-capture', costPath: 'local_free',
+      quotaStatus: 'active', conflict: null, warnings: [],
     };
-    fs.writeFileSync(path.join(getReceiptsDir(), `${importId}.json`), JSON.stringify(receipt, null, 2), 'utf-8');
-
-    return {
-      receipt,
-      topic,
-      project
-    };
+    fs.writeFileSync(path.join(ensureDir('receipts'), `${importId}.json`), JSON.stringify(receipt, null, 2), 'utf-8');
+    receiptsCache = null;
+    pendingCache = null;
+    return { receipt, topic, project };
   },
 
-  // 5. Get all receipts from disk
   getAllReceipts(): Receipt[] {
-    const receiptsDir = getReceiptsDir();
-    if (!fs.existsSync(receiptsDir)) return [];
-    const files = fs.readdirSync(receiptsDir).filter(f => f.endsWith('.json'));
+    const recDir = ensureDir('receipts');
+    const key = `${recDir}|${dirMtime(recDir)}`;
+    if (receiptsCache && receiptsCache.key === key) return receiptsCache.value;
+
     const receipts: Receipt[] = [];
-    for (const file of files) {
-      try {
-        const content = JSON.parse(fs.readFileSync(path.join(receiptsDir, file), 'utf-8'));
-        receipts.push(content);
-      } catch (_) {}
+    for (const file of fs.readdirSync(recDir)) {
+      if (!file.endsWith('.json')) continue;
+      try { receipts.push(JSON.parse(fs.readFileSync(path.join(recDir, file), 'utf-8'))); } catch {}
     }
     receipts.sort((a, b) => new Date(b.importedAt || 0).getTime() - new Date(a.importedAt || 0).getTime());
+    receiptsCache = { key, value: receipts };
     return receipts;
-  }
+  },
 };

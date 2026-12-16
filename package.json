@@ -4,11 +4,22 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "start": "tsx server/index.ts",
     "client": "vite",
     "server": "tsx watch server/index.ts",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "vitest run",
+    "deploy:local": "npm run build && bash scripts/launchd-service.sh restart",
+    "service:install": "bash scripts/launchd-service.sh install",
+    "service:restart": "bash scripts/launchd-service.sh restart",
+    "service:status": "bash scripts/launchd-service.sh status",
+    "service:logs": "bash scripts/launchd-service.sh logs",
+    "service:uninstall": "bash scripts/launchd-service.sh uninstall",
+    "demo:gemini": "tsx scripts/render-gemini-demo.ts",
+    "import:obsidian": "node scripts/import-obsidian.js"
   },
   "dependencies": {
+    "@google/genai": "^3.5.0",
     "clsx": "^2.1.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
@@ -25,12 +36,14 @@
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.2",
+    "fast-check": "^4.11.0",
     "postcss": "^8.5.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
-    "vite": "^6.1.0"
+    "vite": "^6.1.0",
+    "vitest": "^5.1.2"
   }
 }

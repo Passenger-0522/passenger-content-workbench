@@ -32,3 +32,47 @@ dist-ssr/
 *.demo_backup
 data/archive_selftest_backup/
 test_*.py
+scripts/archive/
+
+# Maitian multi-platform publishing runtime & isolated Chrome profile
+data/maitian-chrome-profile/
+data/maitian-bundles/
+data/maitian_analytics.json
+data/maitian_proxy_config.json
+
+# Local secrets, runtime state, logs & user media
+data/mobile_gateway_state.json
+data/settings.json
+data/logs/
+data/media/
+data/incoming/
+data/receipts/
+data/work_snapshots.json
+data/x_sync_state.json
+data/daily_hunter_state.json
+data/intel_signals.json
+data/evolution_events.json
+data/evolution_proposals.json
+data/analytics_history.json
+data/search_history.json
+data/platform_sync_state.json
+data/cloud_ops_sync_state.json
+
+# Cloudflare Wrangler local cache
+.wrangler/
+
+# Local video production workspaces & large media binaries
+factory-blueprint/
+kouji-video/
+wenyan-factory/
+why_i_love_humans/
+projects/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.ogg
+
+# Scratch scripts with local credentials
+scripts/test-everos-mcp.py

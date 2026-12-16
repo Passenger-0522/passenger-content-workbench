@@ -1,0 +1,4 @@
+{"title":"Anthropic 员工讲解 Claude 聊天内交互式可视化的用法","summary":"Anthropic 开发者关系的 Ado Kukic 讲解 Claude 在聊天中生成的交互式 HTML 可视化：由 Claude 根据问题从零生成、非模板套用，可点击图内元素触发下一步提示，也可直接要求“画成图”“加个滑块”或上传 CSV 让 Claude 出图。 · 推荐理由：Anthropic 员工以第一手身份讲解 Claude 聊天内交互式可视化的生成逻辑、保存方式和使用示例，方法可直接迁移到日常提问。","source":"aihot","overseasMomentum":84,"domesticCount":1,"label":"accept","at":"2026-12-07T06:15:59.360Z"}
+{"title":"Claude Code 工作流实测","summary":"实测提示词与自动化经验","source":"deepseek","overseasMomentum":75,"domesticCount":0,"label":"accept","at":"2026-12-13T14:04:41.758Z"}
+{"title":"Claude Code 工作流实测","summary":"实测提示词与自动化经验","source":"deepseek","overseasMomentum":75,"domesticCount":0,"label":"accept","at":"2026-12-16T09:08:44.927Z"}
+{"title":"Claude Code 工作流实测","summary":"实测提示词与自动化经验","source":"deepseek","overseasMomentum":75,"domesticCount":0,"label":"accept","at":"2026-12-16T09:11:45.992Z"}

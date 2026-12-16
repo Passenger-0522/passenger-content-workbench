@@ -55,7 +55,7 @@ if [[ "$IS_ONLINE" -eq 1 ]]; then
     const sourceUrl = process.argv[3];
     const platform = process.argv[4];
     console.log(JSON.stringify({ rawInput: input, title, sourceUrl: sourceUrl || undefined, platform }));
-  " "$RAW_INPUT" "$TITLE" "$SOURCE_URL" "$PLATFORM")"
+  " -- "$RAW_INPUT" "$TITLE" "$SOURCE_URL" "$PLATFORM")"
 
   # 获取本地握手鉴权 Token
   TOKEN="${WORKBENCH_SESSION_TOKEN:-}"

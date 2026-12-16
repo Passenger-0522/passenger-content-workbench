@@ -1,0 +1,19 @@
+{
+  "name": "passenger 创作数据台",
+  "short_name": "创作数据台",
+  "description": "5平台视频与帖子涨粉、浏览、点赞、收藏极速看板",
+  "start_url": "/m",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#181817",
+  "theme_color": "#181817",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect width='128' height='128' rx='28' fill='%23181817'/><path fill='%23e98c68' d='M26 102Q42 32 102 26Q92 90 46 90L84 44Z'/></svg>",
+      "sizes": "128x128",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

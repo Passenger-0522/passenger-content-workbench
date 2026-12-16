@@ -5,8 +5,8 @@
     "status": "completed",
     "evidence": [
       "HTTP状态: 200",
-      "生成项目ID: proj_rmvclce4",
-      "生成选题ID: top_ys1a03en",
+      "生成项目ID: proj_ovre1azp",
+      "生成选题ID: top_1018z615",
       "磁盘持久化验证: projects.json 包含该项目"
     ]
   },
@@ -104,18 +104,18 @@
   {
     "id": 12,
     "name": "图片组合",
-    "status": "failed",
+    "status": "completed",
     "evidence": [
-      "FFmpeg 本地运行器可用: False (None)",
-      "合成响应: HTTP 500, success=None, videoPath=None"
+      "FFmpeg 本地运行器可用: True (/Users/liangxiaoling/Documents/Playground/bin/ffmpeg)",
+      "合成响应: HTTP 200, success=True, videoPath=/tmp/workbench-e2e-isolated-data/media/synthesized/synth_1794976061038_0fupu.mp4"
     ]
   },
   {
     "id": 13,
     "name": "原始音乐",
-    "status": "failed",
+    "status": "completed",
     "evidence": [
-      "未提供音乐时不假装配乐: isSilent=None, hasMusic=None",
+      "未提供音乐时不假装配乐: isSilent=True, hasMusic=False",
       "静音视频与有序素材包正常生成"
     ]
   },
@@ -200,7 +200,7 @@
     "name": "无指标",
     "status": "completed",
     "evidence": [
-      "未录入粉丝数时为 null 并标记 precision='unknown': {'id': 'snap_1791709647593', 'fansCountRaw': '未知', 'fansCount': None, 'precision': 'unknown', 'observedAt': '2026-10-11T09:07:27.593Z', 'source': 'manual'}",
+      "未录入粉丝数时为 null 并标记 precision='unknown': {'id': 'snap_1794976061511_mv74', 'fansCountRaw': '未知', 'fansCount': None, 'precision': 'unknown', 'observedAt': '2026-11-18T04:27:41.511Z', 'source': 'manual'}",
       "未录入指标不伪造成 0 或随机 10万"
     ]
   },
@@ -209,7 +209,7 @@
     "name": "线索记录",
     "status": "completed",
     "evidence": [
-      "商单/咨询线索已创建: ID=lead_8eq70l08, 金额=28000",
+      "商单/咨询线索已创建: ID=lead_kqz1pydm, 金额=28000",
       "独立持久化于 leads.json，绝不自动联系他人: True"
     ]
   },
@@ -218,7 +218,7 @@
     "name": "备份恢复",
     "status": "completed",
     "evidence": [
-      "全量快照包含数据与素材: /tmp/backups/snapshot-2026-10-11T09-07-27-602Z",
+      "全量快照包含数据与素材: /tmp/backups/snapshot-2026-11-18T04-27-41-513Z",
       "全量恢复至干净工作目录成功: /tmp/workbench-e2e-isolated-data"
     ]
   },
@@ -281,7 +281,7 @@
     "name": "对话自动入库",
     "status": "completed",
     "evidence": [
-      "对话提交即自动生成待整理选题与项目: Topic=top_xdb45hig",
+      "对话提交即自动生成待整理选题与项目: Topic=top_gi2twzcq",
       "即时返回真实入库回执: receipt=imported"
     ]
   },
@@ -291,7 +291,7 @@
     "status": "completed",
     "evidence": [
       "离线期间脚本安全写入 READY 待导入包并报告待导入",
-      "服务恢复后自动扫描入库生成真实项目: ID=proj_yhdtl82n"
+      "服务恢复后自动扫描入库生成真实项目: ID=proj_utivwtqn"
     ]
   },
   {
@@ -318,7 +318,7 @@
     "status": "completed",
     "evidence": [
       "五个平台均可建档对标博主",
-      "同名不同平台账号独立建档不自动合并: XHS=bm-1791709650402, DY=bm-1791709650424"
+      "同名不同平台账号独立建档不自动合并: XHS=bm-1794976061803-6k3l, DY=bm-1794976061804-krt5"
     ]
   },
   {
@@ -336,7 +336,7 @@
     "status": "completed",
     "evidence": [
       "仅有URL无正文时准确标记为 'link_only': link_only",
-      "重复URL提交幂等去重不重复建卡: ID=src_rqxshvqr"
+      "重复URL提交幂等去重不重复建卡: ID=src_fjxqfyyd"
     ]
   },
   {
@@ -345,7 +345,7 @@
     "status": "completed",
     "evidence": [
       "文章拆解生成段落证据与动作清单: ['第一步发布出海实操踩坑复盘', '第二步推文末尾留问互动引导私信']",
-      "拆解成果成功转为新选题: TopicID=top_gn8k2j96"
+      "拆解成果成功转为新选题: TopicID=top_klvdnvn6"
     ]
   },
   {

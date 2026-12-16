@@ -1,21 +1,8 @@
-import React, { useState, useMemo } from 'react';
+import { PageHeader } from './ui/PageHeader';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { BenchmarkAccount, BenchmarkWork } from '../types';
 import { api } from '../api';
-import { 
-  RefreshCw, 
-  Plus, 
-  ExternalLink, 
-  X, 
-  Search, 
-  Sliders, 
-  Sparkles, 
-  Flame, 
-  ChevronRight,
-  TrendingUp,
-  Clock,
-  Layers,
-  FileText
-} from 'lucide-react';
+import { RefreshCw, Plus, ExternalLink, X, Search, Sparkles, Flame, TrendingUp, Clock, BarChart3 } from 'lucide-react';
 
 interface BenchmarkStudioProps {
   accounts: BenchmarkAccount[];
@@ -24,985 +11,640 @@ interface BenchmarkStudioProps {
   onOpenDeconstructModal?: (title: string) => void;
 }
 
+const EMPTY_ADD = { name: '', type: 'benchmark' as 'benchmark' | 'mentor', platform: 'douyin', profileUrl: '', direction: '', fans: '', median: '' };
+const EMPTY_WORK = { title: '', url: '', likes: '', favorites: '', comments: '', shares: '', publishTime: '' };
+const FIELD_CLS = 'field';
+
+const Modal: React.FC<{ title: string; sub?: string; wide?: boolean; onClose: () => void; children: React.ReactNode }> = ({
+  title, sub, wide, onClose, children,
+}) => (
+  <div className="modal-backdrop">
+    <div role="dialog" aria-modal="true" className={`modal-panel ${wide ? 'max-w-xl' : 'max-w-md'} p-5 space-y-3.5`}>
+      <div className="flex items-center justify-between pb-2 border-b border-subtle">
+        <div>
+          <h3 className="text-sm font-bold text-primary">{title}</h3>
+          {sub && <span className="text-[11px] text-muted tabular-nums">{sub}</span>}
+        </div>
+        <button aria-label="关闭" onClick={onClose} className="text-muted hover:text-secondary"><X className="w-4 h-4" /></button>
+      </div>
+      {children}
+    </div>
+  </div>
+);
+
+const Sparkline: React.FC<{ data: number[]; median: number }> = ({ data, median }) => {
+  const gradientId = React.useId();
+  if (!data?.length) return null;
+  const w = 240, h = 65, pad = 6;
+  const min = Math.min(...data) * 0.8;
+  const max = Math.max(...data, median * 1.5) * 1.15;
+  const rng = max - min || 1;
+  const pts = data.map((val, i) => ({
+    x: pad + (data.length > 1 ? i / (data.length - 1) : 0.5) * (w - pad * 2),
+    y: h - pad - ((val - min) / rng) * (h - pad * 2), val,
+  }));
+  const d = pts.reduce((acc, p, i) => {
+    if (i === 0) return `M ${p.x} ${p.y}`;
+    const cx = (pts[i - 1].x + p.x) / 2;
+    return `${acc} C ${cx} ${pts[i - 1].y}, ${cx} ${p.y}, ${p.x} ${p.y}`;
+  }, '');
+  const medY = h - pad - ((median - min) / rng) * (h - pad * 2);
+  return (
+    <svg role="img" aria-label="互动趋势与中位线" className="w-full h-16 overflow-visible" viewBox={`0 0 ${w} ${h}`}>
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="rgb(var(--accent))" stopOpacity="0.28" />
+          <stop offset="100%" stopColor="rgb(var(--accent))" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={`${d} L ${pts[pts.length - 1].x} ${h} L ${pts[0].x} ${h} Z`} fill={`url(#${gradientId})`} />
+      <line x1={pad} y1={medY} x2={w - pad} y2={medY} stroke="rgb(var(--text-muted))" strokeWidth="1" strokeDasharray="2,3" strokeOpacity="0.6" />
+      <path d={d} fill="none" stroke="rgb(var(--text-secondary))" strokeWidth="1.2" strokeLinecap="round" />
+      {pts.filter(p => p.val >= median * 1.4).map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="2.8" fill="rgb(var(--accent))" stroke="rgb(var(--surface))" strokeWidth="1.2" />)}
+    </svg>
+  );
+};
+
+function snapshotDiff(snaps?: BenchmarkAccount['snapshots']) {
+  if (!snaps || snaps.length < 2) return null;
+  const [latest, prev] = [...snaps].sort((a, b) => (b.observedAt || '').localeCompare(a.observedAt || ''));
+  if (latest.fansCount != null && prev.fansCount != null) {
+    const d = latest.fansCount - prev.fansCount;
+    return d === 0 ? '0 (无变动)' : `${d > 0 ? '+' : ''}${d.toLocaleString()} (有界变动)`;
+  }
+  return '非数值快照对比';
+}
+
 export const BenchmarkStudio: React.FC<BenchmarkStudioProps> = ({
-  accounts,
-  onRefreshAccounts,
-  onNavigateTab,
-  onOpenDeconstructModal
+  accounts, onRefreshAccounts, onNavigateTab, onOpenDeconstructModal,
 }) => {
-  // State for filters matching the screenshot
-  const [subTab, setSubTab] = useState<'incoming' | 'benchmarks' | 'reports'>('benchmarks');
-  const [threshold, setThreshold] = useState<number>(4); // 4x 爆款门槛
-  const [dateRange, setDateRange] = useState<'week' | 'month' | 'all'>('week'); // 这一周 | 30天 | 全部
-  const [workFilter, setWorkFilter] = useState<'viral' | 'all'>('viral'); // 爆款 | 全部作品
-  const [searchKeyword, setSearchKeyword] = useState<string>('');
-  const [sortBy, setSortBy] = useState<'multiplier' | 'likes' | 'time'>('multiplier'); // 按倍数 | 按点赞 | 按时间
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [viewMode, setViewMode] = useState<'radar' | 'accounts'>('radar');
+  const [threshold, setThreshold] = useState(2.5);
+  const [dateRange, setDateRange] = useState<'week' | 'month' | 'all'>('week');
+  const [workFilter, setWorkFilter] = useState<'viral' | 'all'>('viral');
+  const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<'multiplier' | 'likes' | 'time'>('multiplier');
+  const [syncing, setSyncing] = useState(false);
 
-  // Modal for adding a new benchmark / mentor
-  const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
-  const [newAccountName, setNewAccountName] = useState<string>('');
-  const [newAccountType, setNewAccountType] = useState<'benchmark' | 'mentor'>('benchmark');
-  const [newAccountPlatform, setNewAccountPlatform] = useState<string>('douyin');
-  const [newAccountProfileUrl, setNewAccountProfileUrl] = useState<string>('');
-  const [newAccountDirection, setNewAccountDirection] = useState<string>('');
-  const [newAccountWhy, setNewAccountWhy] = useState<string>('');
-  const [newAccountFans, setNewAccountFans] = useState<string>('');
-  const [newAccountMedian, setNewAccountMedian] = useState<string>('');
+  // Velocity & Breakout Radar state
+  const [radarWindow, setRadarWindow] = useState<number>(168);
+  const [radarOrigin, setRadarOrigin] = useState<'all' | 'benchmark' | 'self'>('all');
+  const [radarPlatform, setRadarPlatform] = useState<string>('all');
+  const [radarData, setRadarData] = useState<any>(null);
+  const [radarLoading, setRadarLoading] = useState(false);
 
-  // Follower Snapshot Modal State (PRD Cases 35/36)
-  const [activeSnapshotAccount, setActiveSnapshotAccount] = useState<BenchmarkAccount | null>(null);
-  const [snapFansRaw, setSnapFansRaw] = useState<string>('');
-  const [snapPrecision, setSnapPrecision] = useState<'exact' | 'approximate' | 'unknown' | 'error'>('approximate');
-  const [snapSource, setSnapSource] = useState<'manual' | 'tikhub'>('manual');
-  const [snapError, setSnapError] = useState<string>('');
-  const [isSavingSnapshot, setIsSavingSnapshot] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addForm, setAddForm] = useState(EMPTY_ADD);
+  const [workAcc, setWorkAcc] = useState<BenchmarkAccount | null>(null);
+  const [workForm, setWorkForm] = useState(EMPTY_WORK);
+  const [savingWork, setSavingWork] = useState(false);
+  const [snapAcc, setSnapAcc] = useState<BenchmarkAccount | null>(null);
+  const [snap, setSnap] = useState({ raw: '', precision: 'approximate' as 'exact' | 'approximate' | 'unknown' | 'error', source: 'manual' as 'manual' | 'tikhub', error: '' });
+  const [savingSnap, setSavingSnap] = useState(false);
+  const [reportAcc, setReportAcc] = useState<BenchmarkAccount | null>(null);
+  const [reportInput, setReportInput] = useState('');
 
-  // Timeline / Sample Report Modal State (PRD Case 39)
-  const [activeTimelineAccount, setActiveTimelineAccount] = useState<BenchmarkAccount | null>(null);
-  const [geminiReportInput, setGeminiReportInput] = useState<string>('');
-  const [isSavingReport, setIsSavingReport] = useState(false);
-
-  // Handle toggling account between "老师" and "对标"
-  const handleToggleType = async (account: BenchmarkAccount, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const nextType = account.type === 'benchmark' ? 'mentor' : 'benchmark';
+  const loadRadar = useCallback(async () => {
+    setRadarLoading(true);
     try {
-      await api.updateBenchmark(account.id, { type: nextType });
-      onRefreshAccounts();
+      const res = await api.getVelocityRadar({
+        windowHours: radarWindow,
+        origin: radarOrigin,
+        platform: radarPlatform,
+        minBreakout: threshold,
+        limit: 25,
+      });
+      setRadarData(res);
     } catch (err) {
-      console.error('Failed to toggle account type:', err);
+      console.error('Failed to load velocity radar:', err);
+    } finally {
+      setRadarLoading(false);
     }
+  }, [radarWindow, radarOrigin, radarPlatform, threshold]);
+
+  useEffect(() => { loadRadar(); }, [loadRadar, accounts.length]);
+
+  const handleToggleType = async (acc: BenchmarkAccount, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try { await api.updateBenchmark(acc.id, { type: acc.type === 'benchmark' ? 'mentor' : 'benchmark' }); onRefreshAccounts(); }
+    catch (err) { console.error(err); }
   };
 
-  // Handle deleting an account
-  const handleDeleteAccount = async (id: string, name: string, e: React.MouseEvent) => {
+  const handleDelete = async (id: string, name: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!window.confirm(`确定要移除账号「${name}」吗？`)) return;
-    try {
-      await api.deleteBenchmark(id);
-      onRefreshAccounts();
-    } catch (err) {
-      console.error('Failed to delete account:', err);
-    }
+    try { await api.deleteBenchmark(id); onRefreshAccounts(); } catch (err) { console.error(err); }
   };
 
-  // Handle syncing all accounts
-  const handleSyncAll = async () => {
-    setIsSyncing(true);
-    try {
-      await api.syncBenchmarks();
-      onRefreshAccounts();
-    } catch (err) {
-      console.error('Failed to sync benchmarks:', err);
-    } finally {
-      setIsSyncing(false);
-    }
+  const handleSync = async () => {
+    setSyncing(true);
+    try { await api.syncBenchmarks(); onRefreshAccounts(); await loadRadar(); } catch (err) { console.error(err); }
+    finally { setSyncing(false); }
   };
 
-  // Handle adding account (PRD 35/36: never invent default fan or engagement metrics)
-  const handleAddSubmit = async (e: React.FormEvent) => {
+  const handleSaveWork = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newAccountName.trim()) return;
+    if (!workAcc || !workForm.title.trim()) return;
+    setSavingWork(true);
+    try {
+      await api.upsertBenchmarkWork(workAcc.id, {
+        title: workForm.title.trim(),
+        url: workForm.url.trim() || undefined,
+        likes: parseInt(workForm.likes, 10) || 0,
+        favorites: workForm.favorites ? parseInt(workForm.favorites, 10) || 0 : 0,
+        comments: workForm.comments ? parseInt(workForm.comments, 10) || 0 : 0,
+        shares: workForm.shares ? parseInt(workForm.shares, 10) || 0 : 0,
+        publishTime: workForm.publishTime.trim() || undefined,
+      });
+      setWorkAcc(null);
+      setWorkForm(EMPTY_WORK);
+      onRefreshAccounts();
+      await loadRadar();
+    } catch (err: any) {
+      alert('录入对标作品失败: ' + err.message);
+    } finally {
+      setSavingWork(false);
+    }
+  };
+
+  // BM-01: Never inject fake default fan/median values when user leaves blank
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addForm.name.trim()) return;
     try {
       await api.createBenchmark({
-        name: newAccountName.trim(),
-        type: newAccountType,
-        platform: newAccountPlatform as any,
-        profileUrl: newAccountProfileUrl.trim() || undefined,
-        contentDirection: newAccountDirection.trim() || undefined,
-        whyBenchmark: newAccountWhy.trim() || undefined,
-        fansCount: newAccountFans.trim() ? newAccountFans.trim() : '未知',
-        medianEngagement: newAccountMedian.trim() ? parseInt(newAccountMedian) : 0,
+        name: addForm.name.trim(), type: addForm.type, platform: addForm.platform as any,
+        profileUrl: addForm.profileUrl.trim() || undefined,
+        contentDirection: addForm.direction.trim() || undefined,
+        fansCount: addForm.fans.trim() ? addForm.fans.trim() : '未知',
+        medianEngagement: addForm.median.trim() ? parseInt(addForm.median, 10) || 0 : 0,
       });
-      setIsAddModalOpen(false);
-      setNewAccountName('');
-      setNewAccountProfileUrl('');
-      setNewAccountDirection('');
-      setNewAccountWhy('');
-      setNewAccountFans('');
-      setNewAccountMedian('');
+      setAddOpen(false);
+      setAddForm(EMPTY_ADD);
       onRefreshAccounts();
-    } catch (err) {
-      console.error('Failed to add account:', err);
-    }
+    } catch (err) { console.error(err); }
   };
 
-  // Handle saving follower snapshot (PRD 35/36)
-  const handleSaveSnapshot = async (e: React.FormEvent) => {
+  const handleSaveSnap = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeSnapshotAccount) return;
-    setIsSavingSnapshot(true);
+    if (!snapAcc) return;
+    setSavingSnap(true);
     try {
-      await api.addFollowerSnapshot(activeSnapshotAccount.id, {
-        fansCountRaw: snapFansRaw.trim() || '未知',
-        precision: snapPrecision,
-        source: snapSource,
-        error: snapPrecision === 'error' ? (snapError.trim() || '采集失败') : undefined
+      await api.addFollowerSnapshot(snapAcc.id, {
+        fansCountRaw: snap.raw.trim() || '未知', precision: snap.precision, source: snap.source,
+        error: snap.precision === 'error' ? snap.error.trim() || '采集失败' : undefined,
       });
-      setActiveSnapshotAccount(null);
-      setSnapFansRaw('');
-      setSnapError('');
+      setSnapAcc(null);
       onRefreshAccounts();
-    } catch (err: any) {
-      alert('保存粉丝快照失败: ' + err.message);
-    } finally {
-      setIsSavingSnapshot(false);
-    }
+    } catch (err: any) { alert('保存粉丝快照失败: ' + err.message); }
+    finally { setSavingSnap(false); }
   };
 
-  // Helper to compute snapshot diff between two recent snapshots
-  const computeSnapshotDiff = (snapshots?: any[]) => {
-    if (!snapshots || snapshots.length < 2) return null;
-    const sorted = [...snapshots].sort((a, b) => (b.observedAt || '').localeCompare(a.observedAt || ''));
-    const latest = sorted[0];
-    const prev = sorted[1];
-    if (latest.fansCount !== null && latest.fansCount !== undefined && prev.fansCount !== null && prev.fansCount !== undefined) {
-      const diff = latest.fansCount - prev.fansCount;
-      if (diff === 0) return '0 (无变动)';
-      return `${diff > 0 ? '+' : ''}${diff.toLocaleString()} (有界变动)`;
-    }
-    return '非数值快照对比';
-  };
-
-  // Filtered accounts
   const filteredAccounts = useMemo(() => {
-    return accounts.filter(acc => {
-      if (searchKeyword.trim()) {
-        const matchesName = acc.name.toLowerCase().includes(searchKeyword.toLowerCase());
-        const matchesWork = acc.works?.some(w => w.title.toLowerCase().includes(searchKeyword.toLowerCase()));
-        if (!matchesName && !matchesWork) return false;
-      }
-      return true;
-    });
-  }, [accounts, searchKeyword]);
+    const q = search.trim().toLowerCase();
+    return q ? accounts.filter(a => a.name.toLowerCase().includes(q) || a.works?.some(w => w.title.toLowerCase().includes(q))) : accounts;
+  }, [accounts, search]);
 
-  // Aggregate viral samples based on time range and threshold
   const sampleWorks = useMemo(() => {
+    const nowMs = Date.now();
+    const cutoffMs = dateRange === 'week' ? nowMs - 7 * 86400e3 : dateRange === 'month' ? nowMs - 30 * 86400e3 : 0;
     const list: Array<BenchmarkWork & { accountName: string }> = [];
-    accounts.forEach(acc => {
-      acc.works?.forEach(w => {
-        if (dateRange === 'week' && w.publishTime < '2026-10-06') return;
-        if (dateRange === 'month' && w.publishTime < '2026-09-09') return;
-        if (workFilter === 'viral' && w.multiplier < threshold) return;
+    for (const acc of accounts) {
+      for (const w of acc.works || []) {
+        const pubMs = new Date((w.publishTime || '').replace(' ', 'T')).getTime();
+        if (cutoffMs > 0 && Number.isFinite(pubMs) && pubMs < cutoffMs) continue;
+        if (workFilter === 'viral' && w.multiplier < threshold) continue;
         list.push({ ...w, accountName: acc.name });
-      });
-    });
-
-    if (sortBy === 'multiplier') {
-      list.sort((a, b) => b.multiplier - a.multiplier);
-    } else if (sortBy === 'likes') {
-      list.sort((a, b) => b.likes - a.likes);
-    } else {
-      list.sort((a, b) => b.publishTime.localeCompare(a.publishTime));
+      }
     }
-    return list;
+    return list.sort((a, b) => sortBy === 'multiplier' ? b.multiplier - a.multiplier : sortBy === 'likes' ? b.likes - a.likes : b.publishTime.localeCompare(a.publishTime));
   }, [accounts, dateRange, workFilter, threshold, sortBy]);
 
-  const totalWorksAcrossAccounts = useMemo(() => {
-    return accounts.reduce((acc, a) => acc + (a.works?.length || 0), 0);
+  const olderCount = Math.max(0, accounts.reduce((s, a) => s + (a.works?.length || 0), 0) - sampleWorks.length);
+  const latestSync = useMemo(() => {
+    const ts = accounts.flatMap(a => [a.latestSnapshot?.observedAt || '', a.lastSyncedAt || '']).sort().pop();
+    return ts ? new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '未记录';
   }, [accounts]);
-
-  const olderWorksCount = Math.max(0, totalWorksAcrossAccounts - sampleWorks.length);
-
-  const latestSyncTime = useMemo(() => {
-    let latest = '';
-    accounts.forEach(a => {
-      if (a.latestSnapshot?.observedAt && a.latestSnapshot.observedAt > latest) {
-        latest = a.latestSnapshot.observedAt;
-      }
-      if (a.lastSyncedAt && a.lastSyncedAt > latest) {
-        latest = a.lastSyncedAt;
-      }
-    });
-    return latest ? new Date(latest).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '未记录';
-  }, [accounts]);
-
-  // Helper to draw smooth trend sparklines with peak points
-  const renderSparkline = (data: number[], median: number) => {
-    if (!data || data.length === 0) return null;
-    const width = 240;
-    const height = 65;
-    const padding = 6;
-    const minVal = Math.min(...data) * 0.8;
-    const maxVal = Math.max(...data, median * 1.5) * 1.15;
-    const range = maxVal - minVal || 1;
-
-    const points = data.map((val, idx) => {
-      const x = padding + (idx / (data.length - 1)) * (width - padding * 2);
-      const y = height - padding - ((val - minVal) / range) * (height - padding * 2);
-      return { x, y, val };
-    });
-
-    // Generate smooth SVG curve
-    let pathD = `M ${points[0].x} ${points[0].y}`;
-    for (let i = 0; i < points.length - 1; i++) {
-      const p0 = points[i];
-      const p1 = points[i + 1];
-      const cpX = (p0.x + p1.x) / 2;
-      pathD += ` C ${cpX} ${p0.y}, ${cpX} ${p1.y}, ${p1.x} ${p1.y}`;
-    }
-
-    const areaD = `${pathD} L ${points[points.length - 1].x} ${height} L ${points[0].x} ${height} Z`;
-
-    // Median line y
-    const medianY = height - padding - ((median - minVal) / range) * (height - padding * 2);
-
-    // Identify peaks (above median * 1.4)
-    const peakPoints = points.filter(p => p.val >= median * 1.4);
-
-    return (
-      <svg className="w-full h-16 overflow-visible" viewBox={`0 0 ${width} ${height}`}>
-        <defs>
-          <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#f97316" stopOpacity="0.28" />
-            <stop offset="85%" stopColor="#ffedd5" stopOpacity="0.12" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-
-        {/* Shaded Area */}
-        <path d={areaD} fill="url(#trendGrad)" />
-
-        {/* Median dashed reference line */}
-        <line
-          x1={padding}
-          y1={medianY}
-          x2={width - padding}
-          y2={medianY}
-          stroke="#94a3b8"
-          strokeWidth="1"
-          strokeDasharray="2,3"
-          strokeOpacity="0.6"
-        />
-
-        {/* Trend Line */}
-        <path
-          d={pathD}
-          fill="none"
-          stroke="#475569"
-          strokeWidth="1.2"
-          strokeLinecap="round"
-        />
-
-        {/* Viral Spike Dots */}
-        {peakPoints.map((p, idx) => (
-          <g key={idx}>
-            <circle
-              cx={p.x}
-              cy={p.y}
-              r="2.8"
-              fill="#ea580c"
-              stroke="#ffffff"
-              strokeWidth="1.2"
-            />
-          </g>
-        ))}
-      </svg>
-    );
-  };
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto pb-16 font-sans">
-      {/* 1. Header Section */}
-      <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pt-1">
-        <div className="space-y-2">
-          {/* Breadcrumb */}
-          <div className="flex items-center space-x-1.5 text-xs font-medium text-[#e1523d]">
-            <span>进项</span>
-            <span>·</span>
-            <span>老师和对标</span>
-          </div>
-
-          {/* Title */}
-          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-            老师和对标
-          </h1>
-
-          {/* Explanatory notes */}
-          <p className="text-xs text-slate-500 max-w-3xl leading-relaxed">
-            老师是学理念的，对标是看要不要复制的；点击卡片上的「老师 / 对标」切换。他们新发的视频在「进来的」的「老师」「对标」两栏里，你自己去看。这里不自动拆任何一条：想拆就点那条的「拆解」。
-          </p>
-        </div>
-
-        {/* Sync Action and Schedule Note */}
-        <div className="flex flex-col items-start md:items-end space-y-1.5 shrink-0">
-          <button
-            onClick={handleSyncAll}
-            disabled={isSyncing}
-            className="inline-flex items-center space-x-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-medium shadow-sm transition-all"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? '正在检查最新作品...' : '同步老师和对标'}</span>
+    <div className="studio-page">
+      <PageHeader eyebrow="选题研究 · 账号观察" title="老师和对标"
+        description="从老师学理念，从对标账号看做法。点击卡片切换身份，选中作品后可手动拆解。">
+        <div className="flex flex-col items-start gap-1.5 md:items-end">
+          <button onClick={handleSync} disabled={syncing} className="btn-primary">
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />{syncing ? '正在检查...' : '同步老师和对标'}
           </button>
-          <span className="text-[11px] text-slate-400 text-right leading-tight max-w-xs">
-            最近采样：{latestSyncTime} · 仅采集公开最新页，不自动消耗点数
-          </span>
+          <span className="text-[11px] text-muted">最近采样：{latestSync} · 仅采集公开最新页</span>
         </div>
-      </div>
+      </PageHeader>
 
-      {/* 2. Sub-Tabs Bar */}
-      <div className="flex items-center space-x-8 border-b border-slate-200 text-xs sm:text-sm font-medium">
-        <button
-          onClick={() => onNavigateTab('radar')}
-          className="pb-2.5 text-slate-500 hover:text-slate-800 transition-colors"
-        >
-          进来的
-        </button>
-        <button
-          onClick={() => setSubTab('benchmarks')}
-          className="pb-2.5 text-[#e1523d] border-b-2 border-[#e1523d] font-semibold"
-        >
-          老师和对标
-        </button>
-        <button
-          onClick={() => onNavigateTab('ideas')}
-          className="pb-2.5 text-slate-500 hover:text-slate-800 transition-colors flex items-center space-x-1"
-        >
-          <span>拆解报告</span>
-          <span className="text-[11px] px-1.5 py-0.2 bg-slate-100 text-slate-600 rounded-full font-mono">2</span>
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-medium">
+        <div className="flex flex-wrap items-center gap-5">
+          <button onClick={() => onNavigateTab('radar')} className="pb-2 text-muted hover:text-primary">进来的</button>
+          <button onClick={() => setViewMode('radar')} className={`pb-2 flex items-center gap-1.5 ${viewMode === 'radar' ? 'text-accent border-b-2 border-accent font-semibold' : 'text-muted hover:text-primary'}`}>
+            <Flame className="w-3.5 h-3.5" />起量增速 & 黑马雷达
+            {radarData?.summary?.breakoutCount > 0 && (
+              <span className="text-[10px] px-1.5 py-0.2 bg-accent-soft text-accent rounded-full tabular-nums">{radarData.summary.breakoutCount}</span>
+            )}
+          </button>
+          <button onClick={() => setViewMode('accounts')} className={`pb-2 ${viewMode === 'accounts' ? 'text-accent border-b-2 border-accent font-semibold' : 'text-muted hover:text-primary'}`}>
+            老师和对标 ({accounts.length})
+          </button>
+          <button onClick={() => onNavigateTab('ideas')} className="pb-2 text-muted hover:text-primary flex items-center gap-1">
+            拆解报告
+          </button>
+        </div>
+        <button onClick={() => setAddOpen(true)} className="px-2.5 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover border border-subtle text-secondary flex items-center gap-1">
+          <Plus className="w-3.5 h-3.5" />加对标账号
         </button>
       </div>
 
-      {/* 3. Filter and Control Bar */}
-      <div className="bg-white rounded-xl shadow-xs border border-slate-200/80 p-2 sm:p-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-        {/* Left: 爆款门槛 + Date Range */}
-        <div className="flex flex-wrap items-center gap-4">
-          {/* 爆款门槛 Slider */}
-          <div className="flex items-center space-x-2 pl-1">
-            <span className="text-slate-500 font-medium whitespace-nowrap">爆款门槛</span>
-            <input
-              type="range"
-              min="2"
-              max="10"
-              step="1"
-              value={threshold}
-              onChange={(e) => setThreshold(Number(e.target.value))}
-              className="w-24 sm:w-28 h-1.5 bg-orange-100 rounded-lg appearance-none cursor-pointer accent-orange-600"
-            />
-            <span className="text-orange-600 font-bold font-mono text-xs w-5">{threshold}×</span>
-          </div>
-
-          <div className="h-4 w-px bg-slate-200 hidden sm:block" />
-
-          {/* Date range pills */}
-          <div className="inline-flex bg-slate-100/90 p-0.5 rounded-lg text-slate-600">
-            <button
-              onClick={() => setDateRange('week')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                dateRange === 'week' ? 'bg-white text-slate-900 shadow-xs' : 'hover:text-slate-900'
-              }`}
-            >
-              这一周
-            </button>
-            <button
-              onClick={() => setDateRange('month')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                dateRange === 'month' ? 'bg-white text-slate-900 shadow-xs' : 'hover:text-slate-900'
-              }`}
-            >
-              30天
-            </button>
-            <button
-              onClick={() => setDateRange('all')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                dateRange === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'hover:text-slate-900'
-              }`}
-            >
-              全部
-            </button>
-          </div>
-
-          {/* Viral vs All Works */}
-          <div className="inline-flex bg-slate-100/90 p-0.5 rounded-lg text-slate-600">
-            <button
-              onClick={() => setWorkFilter('viral')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                workFilter === 'viral' ? 'bg-white text-slate-900 shadow-xs' : 'hover:text-slate-900'
-              }`}
-            >
-              爆款
-            </button>
-            <button
-              onClick={() => setWorkFilter('all')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                workFilter === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'hover:text-slate-900'
-              }`}
-            >
-              全部作品
-            </button>
-          </div>
-
-          {/* Search Box */}
-          <div className="relative">
-            <input
-              type="text"
-              placeholder="搜标题"
-              value={searchKeyword}
-              onChange={(e) => setSearchKeyword(e.target.value)}
-              className="pl-7 pr-3 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-orange-500 w-32 sm:w-40"
-            />
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-2 pointer-events-none" />
-          </div>
-        </div>
-
-        {/* Right: Sort buttons */}
-        <div className="flex items-center space-x-1.5 ml-auto">
-          <button
-            onClick={() => setSortBy('multiplier')}
-            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-              sortBy === 'multiplier' ? 'bg-slate-100 text-slate-900 font-semibold' : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            按倍数
-          </button>
-          <button
-            onClick={() => setSortBy('likes')}
-            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-              sortBy === 'likes' ? 'bg-slate-100 text-slate-900 font-semibold' : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            按点赞
-          </button>
-          <button
-            onClick={() => setSortBy('time')}
-            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-              sortBy === 'time' ? 'bg-slate-100 text-slate-900 font-semibold' : 'text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            按时间
-          </button>
-        </div>
-      </div>
-
-      {/* 4. Accounts Cards Grid (4 Columns) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {filteredAccounts.map((account) => {
-          const isMentor = account.type === 'mentor';
-          return (
-            <div
-              key={account.id}
-              className="bg-white rounded-xl border border-slate-200/80 shadow-xs hover:shadow-md transition-shadow p-3.5 flex flex-col justify-between relative group"
-            >
-              {/* Card Header */}
-              <div className="flex items-center justify-between gap-1.5 mb-2">
-                <div className="flex items-center space-x-1.5 min-w-0">
-                  {/* Type Tag (对标 / 老师) with interactive toggle */}
-                  <button
-                    onClick={(e) => handleToggleType(account, e)}
-                    title="点击在「老师 / 对标」之间切换"
-                    className={`px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0 transition-colors cursor-pointer ${
-                      isMentor
-                        ? 'bg-blue-50 text-blue-600 border border-blue-200/60'
-                        : 'bg-slate-100 text-slate-600 border border-slate-200/60'
-                    }`}
-                  >
-                    {isMentor ? '老师' : '对标'}
-                  </button>
-
-                  {/* Account Name */}
-                  <span className="text-xs font-semibold text-slate-800 truncate" title={account.name}>
-                    {account.name}
-                  </span>
-                </div>
-
-                {/* Fans count & delete button */}
-                <div className="flex items-center space-x-1 shrink-0">
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    {account.fansCount}
-                  </span>
-                  <button
-                    onClick={(e) => handleDeleteAccount(account.id, account.name, e)}
-                    className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 transition-opacity p-0.5"
-                    title="移除此账号"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
+      {viewMode === 'radar' ? (
+        <div className="space-y-4">
+          {/* Radar Summary KPIs */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {[
+              { label: '已追踪作品', value: radarData?.summary?.totalTrackedWorks ?? 0, sub: `当前窗口 ${radarData?.summary?.windowWorks ?? 0} 条`, cls: 'text-primary' },
+              { label: '实测增速作品', value: radarData?.summary?.measuredCount ?? 0, sub: '≥2次快照真实赞/小时', cls: 'text-success' },
+              { label: `破圈黑马 (≥${threshold}×)`, value: radarData?.summary?.breakoutCount ?? 0, sub: '相对账号中位点赞倍数', cls: 'text-accent' },
+              { label: '我的待裂变黑马', value: radarData?.summary?.selfBreakoutCount ?? 0, sub: '来自麦田回采数据', cls: 'text-warning' },
+            ].map(card => (
+              <div key={card.label} className="panel p-3.5 space-y-0.5">
+                <div className="text-[11px] text-muted">{card.label}</div>
+                <div className={`text-xl font-bold tabular-nums ${card.cls}`}>{card.value}</div>
+                <div className="text-[10px] text-muted">{card.sub}</div>
               </div>
+            ))}
+          </div>
 
-              {/* Sparkline Trend Chart */}
-              <div className="my-1.5">
-                {renderSparkline(account.trendData, account.medianEngagement)}
+          {/* Radar Filter Strip */}
+          <div className="panel p-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="segments">
+                {([[24, '24h'], [72, '72h'], [168, '7天'], [720, '30天'], [0, '全部']] as const).map(([h, l]) => (
+                  <button key={h} onClick={() => setRadarWindow(h)} className={`px-2.5 py-1 rounded-md font-medium ${radarWindow === h ? 'segment-active' : 'hover:text-primary'}`}>{l}</button>
+                ))}
               </div>
-
-              {/* Stats Row */}
-              <div className="flex items-center justify-between text-[11px] text-slate-500 py-1.5 border-t border-slate-100 font-mono">
-                <div>
-                  <span className="text-slate-400 font-sans mr-0.5">中位</span>
-                  <span className="font-semibold text-slate-700">{account.medianEngagement.toLocaleString()}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-sans mr-0.5">作品</span>
-                  <span className="font-semibold text-slate-700">{account.worksCount}</span>
-                </div>
-                <div>
-                  <span className="text-orange-500 font-sans mr-0.5">爆款</span>
-                  <span className="font-bold text-orange-600">{account.viralCount}</span>
-                </div>
+              <div className="segments">
+                {([['all', '全部来源'], ['benchmark', '对标账号'], ['self', '我的作品']] as const).map(([k, l]) => (
+                  <button key={k} onClick={() => setRadarOrigin(k)} className={`px-2.5 py-1 rounded-md font-medium ${radarOrigin === k ? 'segment-active' : 'hover:text-primary'}`}>{l}</button>
+                ))}
               </div>
+              <select value={radarPlatform} onChange={e => setRadarPlatform(e.target.value)} className="px-2.5 py-1 bg-surface-subtle border border-strong rounded-lg text-xs text-primary">
+                <option value="all">全平台</option>
+                <option value="x">X / 推特</option>
+                <option value="xiaohongshu">小红书</option>
+                <option value="douyin">抖音</option>
+                <option value="channels">视频号</option>
+                <option value="bilibili">B站</option>
+              </select>
+              <div className="flex items-center gap-1.5 pl-1">
+                <span className="text-muted">黑马门槛</span>
+                <input type="range" min={1.5} max={8} step={0.5} value={threshold} onChange={e => setThreshold(Number(e.target.value))} className="w-20 h-1.5 bg-surface-subtle rounded-lg cursor-pointer accent-accent" />
+                <span className="text-secondary font-bold tabular-nums w-8">{threshold.toFixed(1)}×</span>
+              </div>
+            </div>
+            <button onClick={loadRadar} disabled={radarLoading} className="px-2.5 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary flex items-center gap-1 border border-subtle">
+              <RefreshCw className={`w-3 h-3 ${radarLoading ? 'animate-spin' : ''}`} />刷新雷达
+            </button>
+          </div>
 
-              {/* Snapshots diff comparison if available (PRD 35/36) */}
-              {computeSnapshotDiff(account.snapshots) && (
-                <div className="text-[10px] text-slate-500 font-mono my-1 pt-1 border-t border-slate-100 flex items-center justify-between">
-                  <span className="text-slate-400">两期快照对比:</span>
-                  <span className="text-indigo-600 font-semibold">{computeSnapshotDiff(account.snapshots)}</span>
+          {/* Dual Leaderboards: Velocity Rising vs Breakout Dark-Horses */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            {/* Left: Rising Velocity */}
+            <div className="panel overflow-hidden">
+              <div className="px-4 py-3 border-b border-subtle flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-primary">
+                  <TrendingUp className="w-4 h-4 text-success" />
+                  <span>正在起量榜（赞 / 小时增速）</span>
+                </div>
+                <span className="text-[11px] text-muted">优先实测快照差 · 兜底发布均速</span>
+              </div>
+              {!(radarData?.velocityTop?.length) ? (
+                <div className="p-8 text-center text-xs text-muted space-y-2">
+                  <div>当前时间窗口暂无作品数据</div>
+                  <div className="text-[11px]">在「老师和对标」录入对标作品，或在「麦田发车台」回采帖子数据后将自动追踪起量斜率</div>
+                </div>
+              ) : (
+                <div className="divide-y divide-subtle max-h-[420px] overflow-y-auto">
+                  {radarData.velocityTop.map((w: any, idx: number) => (
+                    <div key={w.key} className="p-3 hover:bg-surface-hover flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-mono text-muted w-4">#{idx + 1}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${w.velocityMode === 'measured' ? 'bg-success/15 text-success' : 'bg-surface-subtle text-secondary'}`}>
+                            {w.velocityLikesPerHour} 赞/时 · {w.velocityMode === 'measured' ? `实测 +${w.deltaLikes}/${w.deltaHours}h` : '发布均速'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-surface-subtle text-muted text-[10px] font-mono uppercase">{w.platform}</span>
+                          {w.origin === 'self' && <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-semibold">我的</span>}
+                        </div>
+                        <div className="text-xs font-semibold text-primary line-clamp-2">
+                          {w.url ? <a href={w.url} target="_blank" rel="noopener noreferrer" className="hover:text-accent hover:underline">{w.title}</a> : w.title}
+                        </div>
+                        <div className="text-[11px] text-muted flex flex-wrap gap-3 tabular-nums">
+                          <span>{w.accountName}</span>
+                          <span>赞 {w.likes.toLocaleString()}</span>
+                          <span>藏 {w.favorites.toLocaleString()}</span>
+                          <span>转 {w.shares.toLocaleString()}</span>
+                          <span>快照 {w.snapshotCount}次</span>
+                        </div>
+                      </div>
+                      <button onClick={() => (onOpenDeconstructModal ? onOpenDeconstructModal(w.title) : onNavigateTab('ideas'))} className="px-2.5 py-1 btn-primary rounded-md text-[11px] shrink-0">拆解</button>
+                    </div>
+                  ))}
                 </div>
               )}
+            </div>
 
-              {/* Card Footer: Timestamp & Actions */}
-              <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1.5 border-t border-slate-100/60">
-                {account.isLegacyUnverified ? (
-                  <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-mono text-[9px] border border-amber-200" title="历史未验证基准账号，不代表实时采集">
-                    未验证历史数据
-                  </span>
-                ) : (
-                  <span>{account.lastSyncedAt || '刚刚记录'}</span>
-                )}
-                <div className="flex items-center space-x-1.5">
-                  <button
-                    onClick={() => {
-                      setActiveSnapshotAccount(account);
-                      setSnapFansRaw(account.latestSnapshot?.fansCountRaw || account.fansCount || '');
-                      setSnapPrecision(account.latestSnapshot?.precision || 'approximate');
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-[10px] font-medium transition-colors"
-                    title="添加粉丝快照"
-                  >
-                    快照
+            {/* Right: Breakout Dark-Horses */}
+            <div className="panel overflow-hidden">
+              <div className="px-4 py-3 border-b border-subtle flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-primary">
+                  <Flame className="w-4 h-4 text-accent" />
+                  <span>爆发黑马榜（相对账号中位倍数）</span>
+                </div>
+                <span className="text-[11px] text-muted">小号出爆款一眼揪出</span>
+              </div>
+              {!(radarData?.breakoutTop?.length) ? (
+                <div className="p-8 text-center text-xs text-muted">当前时间窗口暂无爆发样本</div>
+              ) : (
+                <div className="divide-y divide-subtle max-h-[420px] overflow-y-auto">
+                  {radarData.breakoutTop.map((w: any, idx: number) => (
+                    <div key={w.key} className="p-3 hover:bg-surface-hover flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-mono text-muted w-4">#{idx + 1}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${w.isBreakout ? 'bg-accent-soft text-accent' : 'bg-surface-subtle text-secondary'}`}>
+                            {w.breakoutMultiplier.toFixed(1)}× {w.isBreakout ? '黑马' : '常态'}
+                          </span>
+                          <span className="text-[10px] text-muted tabular-nums">({w.likes.toLocaleString()} vs 中位 {w.accountMedianLikes.toLocaleString()})</span>
+                          {w.commerceSignal && <span className="px-1.5 py-0.5 rounded bg-warning/15 text-warning text-[10px] font-semibold">商业/带货信号</span>}
+                        </div>
+                        <div className="text-xs font-semibold text-primary line-clamp-2">
+                          {w.url ? <a href={w.url} target="_blank" rel="noopener noreferrer" className="hover:text-accent hover:underline">{w.title}</a> : w.title}
+                        </div>
+                        <div className="text-[11px] text-muted flex flex-wrap gap-3 tabular-nums">
+                          <span>{w.accountName}</span>
+                          <span>增速 {w.velocityLikesPerHour} 赞/时</span>
+                          <span>{w.publishedAt?.slice(0, 16).replace('T', ' ')}</span>
+                        </div>
+                      </div>
+                      <button onClick={() => (onOpenDeconstructModal ? onOpenDeconstructModal(w.title) : onNavigateTab('ideas'))} className="px-2.5 py-1 btn-primary rounded-md text-[11px] shrink-0">拆解</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Account Schedule & Monetization Profiles */}
+          {radarData?.profiles?.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-primary">
+                <BarChart3 className="w-4 h-4 text-info" />
+                <span>账号排期节奏与变现画像（{radarData.profiles.length} 个活跃账号）</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                {radarData.profiles.map((p: any) => (
+                  <div key={p.accountId} className="panel p-3.5 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-primary truncate">{p.accountName}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-subtle text-muted font-mono uppercase">{p.platform}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums bg-surface-subtle p-2 rounded-lg">
+                      <div><div className="text-muted text-[10px]">中位点赞</div><div className="font-bold text-primary">{p.medianLikes.toLocaleString()}</div></div>
+                      <div><div className="text-muted text-[10px]">黑马率</div><div className="font-bold text-accent">{p.breakoutRatePct}% ({p.breakoutCount}/{p.worksCount})</div></div>
+                      <div><div className="text-muted text-[10px]">商业信号率</div><div className="font-bold text-warning">{p.commerceRatePct}%</div></div>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-muted">
+                      <span className="flex items-center gap-1"><Clock className="w-3 h-3" />黄金时段：<strong className="text-secondary">{p.goldenSlot}</strong></span>
+                      <span>发文间隔：<strong className="text-secondary tabular-nums">{p.avgPublishIntervalHours != null ? `${p.avgPublishIntervalHours}h` : '样本不足'}</strong></span>
+                    </div>
+                    {p.topKeywords?.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {p.topKeywords.map((kw: any) => (
+                          <span key={kw.term} className="text-[10px] px-1.5 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary">
+                            {kw.term} ({kw.count})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+
+      <div className="panel p-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 pl-1">
+            <span className="text-muted font-medium">爆款门槛</span>
+            <input type="range" min={2} max={10} step={1} value={threshold} onChange={e => setThreshold(Number(e.target.value))} className="w-24 h-1.5 bg-surface-subtle rounded-lg cursor-pointer accent-accent" />
+            <span className="text-secondary font-bold tabular-nums w-9 whitespace-nowrap">{threshold.toFixed(1)}×</span>
+          </div>
+          <div className="segments">
+            {([['week', '这一周'], ['month', '30天'], ['all', '全部']] as const).map(([k, l]) => (
+              <button key={k} onClick={() => setDateRange(k)} className={`px-2.5 py-1 rounded-md font-medium ${dateRange === k ? 'segment-active' : 'hover:text-primary'}`}>{l}</button>
+            ))}
+          </div>
+          <div className="segments">
+            {([['viral', '爆款'], ['all', '全部作品']] as const).map(([k, l]) => (
+              <button key={k} onClick={() => setWorkFilter(k)} className={`px-2.5 py-1 rounded-md font-medium ${workFilter === k ? 'segment-active' : 'hover:text-primary'}`}>{l}</button>
+            ))}
+          </div>
+          <div className="relative">
+            <input placeholder="搜标题" value={search} onChange={e => setSearch(e.target.value)} className="pl-7 pr-3 py-1 bg-surface-subtle border border-strong rounded-lg text-xs text-primary w-36" />
+            <Search className="w-3.5 h-3.5 text-muted absolute left-2 top-1.5 pointer-events-none" />
+          </div>
+        </div>
+        <div className="flex items-center gap-1 ml-auto">
+          {([['multiplier', '按倍数'], ['likes', '按点赞'], ['time', '按时间']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => setSortBy(k)} className={`px-2.5 py-1 rounded-md font-medium ${sortBy === k ? 'bg-surface-subtle text-primary font-semibold' : 'text-muted hover:text-primary'}`}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
+        {filteredAccounts.map(acc => {
+          const diff = snapshotDiff(acc.snapshots);
+          return (
+            <div key={acc.id} className="panel hover:border-strong transition-colors p-3.5 flex flex-col justify-between group">
+              <div className="flex items-center justify-between gap-1.5 mb-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <button onClick={e => handleToggleType(acc, e)} className={`px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0 border ${acc.type === 'mentor' ? 'bg-accent-soft text-accent border-subtle' : 'bg-surface-subtle text-muted border-subtle'}`}>
+                    {acc.type === 'mentor' ? '老师' : '对标'}
                   </button>
-                  <button
-                    onClick={() => setActiveTimelineAccount(account)}
-                    className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-medium transition-colors"
-                    title="查看样本时间线与拆解报告"
-                  >
-                    报告
-                  </button>
-                  <a
-                    href={account.profileUrl || '#'}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="hover:text-slate-700 flex items-center space-x-0.5 transition-colors"
-                  >
-                    <span>主页</span>
-                    <ExternalLink className="w-2.5 h-2.5" />
-                  </a>
+                  <span className="text-xs font-semibold text-primary truncate" title={acc.name}>{acc.name}</span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-[11px] text-muted tabular-nums">{acc.fansCount}</span>
+                  <button aria-label={`删除 ${acc.name}`} onClick={e => handleDelete(acc.id, acc.name, e)} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-muted hover:text-danger p-0.5"><X className="w-3 h-3" /></button>
+                </div>
+              </div>
+              <div className="my-1"><Sparkline data={acc.trendData} median={acc.medianEngagement} /></div>
+              <div className="flex justify-between text-[11px] text-muted py-1.5 border-t border-subtle tabular-nums">
+                <span><span className="text-muted font-sans mr-0.5">中位</span><strong className="text-secondary">{acc.medianEngagement.toLocaleString()}</strong></span>
+                <span><span className="text-muted font-sans mr-0.5">作品</span><strong className="text-secondary">{acc.worksCount}</strong></span>
+                <span><span className="text-accent font-sans mr-0.5">爆款</span><strong className="text-accent">{acc.viralCount}</strong></span>
+              </div>
+              {diff && <div className="text-[11px] tabular-nums py-1 border-t border-subtle flex justify-between"><span className="text-muted">快照对比:</span><span className="text-secondary font-semibold">{diff}</span></div>}
+              <div className="flex items-center justify-between text-[11px] text-muted pt-1.5 border-t border-subtle">
+                {acc.isLegacyUnverified ? <span className="px-1.5 py-0.5 rounded bg-warning/10 text-warning tabular-nums text-[11px] border border-subtle">未验证历史</span> : <span>{acc.lastSyncedAt || '刚刚记录'}</span>}
+                <div className="flex items-center gap-1.5">
+                  <button onClick={() => { setWorkAcc(acc); setWorkForm(EMPTY_WORK); }} className="px-1.5 py-0.5 rounded bg-accent-soft hover:bg-surface-hover text-accent font-medium">+作品</button>
+                  <button onClick={() => { setSnapAcc(acc); setSnap({ raw: acc.latestSnapshot?.fansCountRaw || acc.fansCount || '', precision: acc.latestSnapshot?.precision || 'approximate', source: 'manual', error: '' }); }} className="px-1.5 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-accent font-medium">快照</button>
+                  <button onClick={() => { setReportAcc(acc); setReportInput(acc.geminiReportNotes || ''); }} className="px-1.5 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-secondary font-medium">报告</button>
+                  <a href={acc.profileUrl || '#'} target="_blank" rel="noreferrer" className="hover:text-secondary flex items-center gap-0.5">主页<ExternalLink className="w-2.5 h-2.5" /></a>
                 </div>
               </div>
             </div>
           );
         })}
-
-        {/* Add Account Card (+ 加一个老师或对标) */}
-        <div
-          onClick={() => setIsAddModalOpen(true)}
-          className="border-2 border-dashed border-slate-200 hover:border-slate-300 rounded-xl bg-slate-50/60 hover:bg-slate-50 transition-colors flex flex-col items-center justify-center p-6 cursor-pointer text-slate-400 hover:text-slate-600 min-h-[170px]"
-        >
-          <div className="w-7 h-7 rounded-full bg-white shadow-xs flex items-center justify-center mb-2 text-slate-500">
-            <Plus className="w-4 h-4" />
-          </div>
-          <span className="text-xs font-semibold text-slate-700 mb-1">加一个老师或对标</span>
-          <span className="text-[11px] text-slate-400">抖音，小红书，X，视频号</span>
+        <div onClick={() => setAddOpen(true)} className="border-2 border-dashed border-subtle hover:border-strong rounded-lg bg-surface-subtle hover:bg-surface-hover flex flex-col items-center justify-center p-6 cursor-pointer text-muted hover:text-secondary min-h-[170px]">
+          <div className="w-7 h-7 rounded-full bg-surface shadow-panel flex items-center justify-center mb-2 text-muted"><Plus className="w-4 h-4" /></div>
+          <span className="text-xs font-semibold text-secondary mb-0.5">加一个老师或对标</span>
+          <span className="text-[11px] text-muted">抖音，小红书，X，视频号</span>
         </div>
       </div>
 
-      {/* 5. Bottom Section: 爆款样本 */}
-      <div className="space-y-3 pt-4">
-        {/* Header & Legend */}
-        <div className="flex items-center justify-between text-xs">
-          <div className="font-semibold text-slate-800">
-            爆款样本 {sampleWorks.length} 条{olderWorksCount > 0 ? ` · 更早的 ${olderWorksCount} 条在「全部」里` : ''}
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center space-x-3">
+      <div className="space-y-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-primary">爆款样本 {sampleWorks.length} 条{olderCount > 0 ? ` · 更早的 ${olderCount} 条在「全部」里` : ''}</span>
+          <div className="text-[11px] text-muted flex items-center gap-3">
             <span>互动结构：</span>
-            <span className="flex items-center space-x-1">
-              <span className="w-2 h-2 bg-emerald-500 inline-block rounded-xs" />
-              <span>收藏</span>
-            </span>
-            <span className="flex items-center space-x-1">
-              <span className="w-2 h-2 bg-blue-500 inline-block rounded-xs" />
-              <span>转发</span>
-            </span>
-            <span className="flex items-center space-x-1">
-              <span className="w-2 h-2 bg-amber-500 inline-block rounded-xs" />
-              <span>评论（相对点赞）</span>
-            </span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 bg-success rounded-sm" />收藏</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 bg-info rounded-sm" />转发</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 bg-warning rounded-sm" />评论</span>
           </div>
         </div>
 
-        {/* Content Box */}
-        {sampleWorks.length === 0 ? (
-          <div className="bg-white rounded-xl border border-slate-200/80 p-12 flex flex-col items-center justify-center text-center space-y-1.5 shadow-xs">
-            <span className="text-xs font-medium text-slate-700">当前时间范围暂无新爆款</span>
-            <span className="text-xs text-slate-400">
-              {olderWorksCount > 0 ? `更早的 ${olderWorksCount} 条在「全部」里。` : '暂无历史样本，添加对标或导入内容后可查看。'}
-            </span>
-            <button
-              onClick={() => setDateRange('all')}
-              className="mt-2 text-xs text-[#e1523d] hover:underline font-medium"
-            >
-              查看全部历史爆款样本 →
-            </button>
+        {!sampleWorks.length ? (
+          <div className="panel p-10 text-center space-y-1.5">
+            <div className="text-xs font-medium text-secondary">当前时间范围暂无新爆款</div>
+            <button onClick={() => setDateRange('all')} className="text-xs text-accent hover:underline font-medium">查看全部历史爆款样本 →</button>
           </div>
         ) : (
-          <div className="bg-white rounded-xl border border-slate-200/80 shadow-xs divide-y divide-slate-100 overflow-hidden">
-            {sampleWorks.map((work) => (
-              <div key={work.id} className="p-4 hover:bg-slate-50/70 transition-colors flex items-center justify-between gap-4">
-                <div className="space-y-1 min-w-0 flex-1">
-                  <div className="flex items-center space-x-2">
-                    <span className="px-1.5 py-0.5 bg-orange-50 text-orange-600 rounded text-[10px] font-bold font-mono">
-                      {work.multiplier.toFixed(1)}× 爆款
-                    </span>
-                    <span className="text-xs font-semibold text-slate-800 truncate">
-                      {work.title}
-                    </span>
+          <div className="panel divide-y divide-subtle overflow-hidden">
+            {sampleWorks.map(w => (
+              <div key={w.id} className="p-3.5 hover:bg-surface-hover flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-0.5 min-w-0 flex-[1_1_16rem]">
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 bg-surface-subtle text-accent rounded text-[11px] font-bold tabular-nums">{w.multiplier.toFixed(1)}× 爆款</span>
+                    <span className="text-xs font-semibold text-primary truncate">{w.title}</span>
                   </div>
-                  <div className="flex items-center space-x-4 text-[11px] text-slate-400">
-                    <span>来源：{work.accountName}</span>
-                    <span>发布时间：{work.publishTime}</span>
-                  </div>
+                  <div className="text-[11px] text-muted flex gap-4"><span>来源：{w.accountName}</span><span>{w.publishTime}</span></div>
                 </div>
-
-                {/* Metrics Breakdown Bar */}
-                <div className="flex items-center space-x-6 text-xs shrink-0">
-                  <div className="text-right">
-                    <div className="font-semibold text-slate-800 font-mono">{work.likes.toLocaleString()}</div>
-                    <div className="text-[10px] text-slate-400">点赞</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="font-semibold text-emerald-600 font-mono">{work.favorites.toLocaleString()}</div>
-                    <div className="text-[10px] text-slate-400">收藏</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="font-semibold text-blue-600 font-mono">{work.shares.toLocaleString()}</div>
-                    <div className="text-[10px] text-slate-400">转发</div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      if (onOpenDeconstructModal) {
-                        onOpenDeconstructModal(work.title);
-                      } else {
-                        onNavigateTab('ideas');
-                      }
-                    }}
-                    className="px-3 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-md text-xs font-medium transition-colors"
-                  >
-                    拆解
-                  </button>
+                <div className="flex items-center gap-5 text-xs shrink-0 tabular-nums">
+                  <div className="text-right"><div className="font-semibold text-primary">{w.likes.toLocaleString()}</div><div className="text-[11px] font-sans text-muted">点赞</div></div>
+                  <div className="text-right"><div className="font-semibold text-success">{w.favorites.toLocaleString()}</div><div className="text-[11px] font-sans text-muted">收藏</div></div>
+                  <div className="text-right"><div className="font-semibold text-info">{w.shares.toLocaleString()}</div><div className="text-[11px] font-sans text-muted">转发</div></div>
+                  <button onClick={() => (onOpenDeconstructModal ? onOpenDeconstructModal(w.title) : onNavigateTab('ideas'))} className="px-3 py-1 btn-primary rounded-md font-sans font-medium">拆解</button>
                 </div>
               </div>
             ))}
           </div>
         )}
       </div>
-
-      {/* Add Account Modal */}
-      {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 p-6 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-              <h3 className="text-sm font-bold text-slate-900">加一个老师或对标账号</h3>
-              <button
-                onClick={() => setIsAddModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleAddSubmit} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">账号名称 *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="例如：dontbesilent 聊赚钱、徐兆猛"
-                  value={newAccountName}
-                  onChange={(e) => setNewAccountName(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">主页链接 / 平台账号唯一标识 (可选)</label>
-                <input
-                  type="text"
-                  placeholder="例如：https://v.douyin.com/... 或 @handle"
-                  value={newAccountProfileUrl}
-                  onChange={(e) => setNewAccountProfileUrl(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500 font-mono"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">角色定位</label>
-                  <select
-                    value={newAccountType}
-                    onChange={(e) => setNewAccountType(e.target.value as any)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500 bg-white"
-                  >
-                    <option value="benchmark">对标（看要不要复制）</option>
-                    <option value="mentor">老师（学底层理念）</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">主要平台</label>
-                  <select
-                    value={newAccountPlatform}
-                    onChange={(e) => setNewAccountPlatform(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500 bg-white"
-                  >
-                    <option value="douyin">抖音</option>
-                    <option value="xiaohongshu">小红书</option>
-                    <option value="channels">视频号</option>
-                    <option value="twitter">推特 / X</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">粉丝体量 (选填，未知留空)</label>
-                  <input
-                    type="text"
-                    placeholder="如：50万粉（留空记为未知）"
-                    value={newAccountFans}
-                    onChange={(e) => setNewAccountFans(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">中位互动数 (选填，未知留空)</label>
-                  <input
-                    type="number"
-                    placeholder="留空记为 0"
-                    value={newAccountMedian}
-                    onChange={(e) => setNewAccountMedian(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">内容垂直方向 (可选)</label>
-                <input
-                  type="text"
-                  placeholder="例如：商业模式拆解、AI工具流"
-                  value={newAccountDirection}
-                  onChange={(e) => setNewAccountDirection(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-orange-500"
-                />
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAddModalOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-medium shadow-sm"
-                >
-                  确认添加
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        </>
       )}
 
-      {/* Follower Snapshot Modal (PRD Cases 35/36) */}
-      {activeSnapshotAccount && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 p-6 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-              <h3 className="text-sm font-bold text-slate-900">
-                粉丝快照采集 · {activeSnapshotAccount.name}
-              </h3>
-              <button
-                onClick={() => setActiveSnapshotAccount(null)}
-                className="text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
+      {workAcc && (
+        <Modal title={`录入 / 刷新作品指标 · ${workAcc.name}`} sub="同名或同链接更新会自动追加时间快照，计算真实赞/小时增速" onClose={() => setWorkAcc(null)}>
+          <form onSubmit={handleSaveWork} className="space-y-3 text-xs">
+            <input required placeholder="作品标题 *" value={workForm.title} onChange={e => setWorkForm({ ...workForm, title: e.target.value })} className={FIELD_CLS} />
+            <input placeholder="作品链接 (可选，同链接再次录入自动算实测增速)" value={workForm.url} onChange={e => setWorkForm({ ...workForm, url: e.target.value })} className={FIELD_CLS} />
+            <div className="grid grid-cols-2 gap-2.5">
+              <input required type="number" min={0} placeholder="点赞数 *" value={workForm.likes} onChange={e => setWorkForm({ ...workForm, likes: e.target.value })} className={FIELD_CLS} />
+              <input type="number" min={0} placeholder="收藏数" value={workForm.favorites} onChange={e => setWorkForm({ ...workForm, favorites: e.target.value })} className={FIELD_CLS} />
+              <input type="number" min={0} placeholder="评论数" value={workForm.comments} onChange={e => setWorkForm({ ...workForm, comments: e.target.value })} className={FIELD_CLS} />
+              <input type="number" min={0} placeholder="转发数" value={workForm.shares} onChange={e => setWorkForm({ ...workForm, shares: e.target.value })} className={FIELD_CLS} />
             </div>
-
-            <p className="text-xs text-slate-500 leading-relaxed">
-              严格审计：两期快照展示有界变动；采集失败时保留上一有效值，绝不伪造历史趋势。
-            </p>
-
-            <form onSubmit={handleSaveSnapshot} className="space-y-3.5 text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">采集来源</label>
-                  <select
-                    value={snapSource}
-                    onChange={(e) => setSnapSource(e.target.value as any)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none bg-white"
-                  >
-                    <option value="manual">手动录入</option>
-                    <option value="tikhub">TikHub 采集</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">数值精确度</label>
-                  <select
-                    value={snapPrecision}
-                    onChange={(e) => setSnapPrecision(e.target.value as any)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none bg-white"
-                  >
-                    <option value="approximate">约数 (如 50万)</option>
-                    <option value="exact">精确 (如 501,234)</option>
-                    <option value="unknown">未知</option>
-                    <option value="error">采集失败 (保留前值)</option>
-                  </select>
-                </div>
-              </div>
-
-              {snapPrecision !== 'error' ? (
-                <div>
-                  <label className="block text-slate-600 font-medium mb-1">粉丝数文本</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="例如：52.3万、12000"
-                    value={snapFansRaw}
-                    onChange={(e) => setSnapFansRaw(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              ) : (
-                <div>
-                  <label className="block text-rose-600 font-medium mb-1">采集失败原因</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="例如：平台接口限流或凭据失效"
-                    value={snapError}
-                    onChange={(e) => setSnapError(e.target.value)}
-                    className="w-full px-3 py-2 border border-rose-300 rounded-lg focus:outline-none focus:border-rose-500 text-rose-700 bg-rose-50"
-                  />
-                  <p className="text-[10px] text-slate-400 mt-1">保存失败状态时，系统自动保留上一有效快照数值。</p>
-                </div>
-              )}
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveSnapshotAccount(null)}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSavingSnapshot}
-                  className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-medium shadow-sm"
-                >
-                  {isSavingSnapshot ? '保存中...' : '录入快照'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            <input placeholder="发布时间 (可选，如 2026-12-16 18:30，留空为当前)" value={workForm.publishTime} onChange={e => setWorkForm({ ...workForm, publishTime: e.target.value })} className={FIELD_CLS} />
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setWorkAcc(null)} className="px-3 py-1.5 bg-surface-subtle text-secondary rounded-lg font-medium">取消</button>
+              <button type="submit" disabled={savingWork} className="px-4 py-1.5 btn-primary font-medium">{savingWork ? '保存中...' : '保存并写入快照'}</button>
+            </div>
+          </form>
+        </Modal>
       )}
 
-      {/* Account Timeline & Sample Report Modal (PRD Case 39) */}
-      {activeTimelineAccount && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-slate-200 p-6 space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  账号样本分析报告 · {activeTimelineAccount.name}
-                </h3>
-                <span className="text-[11px] text-slate-400 font-mono">
-                  平台: {activeTimelineAccount.platform} | 粉丝体量: {activeTimelineAccount.fansCount}
-                </span>
-              </div>
-              <button
-                onClick={() => setActiveTimelineAccount(null)}
-                className="text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
+      {addOpen && (
+        <Modal title="加一个老师或对标账号" onClose={() => setAddOpen(false)}>
+          <form onSubmit={handleAdd} className="space-y-3 text-xs">
+            <input required placeholder="账号名称 *" value={addForm.name} onChange={e => setAddForm({ ...addForm, name: e.target.value })} className={FIELD_CLS} />
+            <input placeholder="主页链接 / @handle (可选)" value={addForm.profileUrl} onChange={e => setAddForm({ ...addForm, profileUrl: e.target.value })} className={`${FIELD_CLS} tabular-nums`} />
+            <div className="grid grid-cols-2 gap-2.5">
+              <select value={addForm.type} onChange={e => setAddForm({ ...addForm, type: e.target.value as any })} className={FIELD_CLS}>
+                <option value="benchmark">对标（看复制）</option><option value="mentor">老师（学理念）</option>
+              </select>
+              <select value={addForm.platform} onChange={e => setAddForm({ ...addForm, platform: e.target.value })} className={FIELD_CLS}>
+                <option value="douyin">抖音</option><option value="xiaohongshu">小红书</option><option value="channels">视频号</option><option value="twitter">推特 / X</option>
+              </select>
             </div>
-
-            {/* Timeline Info Banner */}
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">已观测样本作品数:</span>
-                <span className="font-bold text-slate-800 font-mono">
-                  {activeTimelineAccount.works?.length || activeTimelineAccount.worksCount || 0} 篇
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">最早观测样本时间:</span>
-                <span className="font-semibold text-slate-700 font-mono">
-                  {activeTimelineAccount.earliestSampleDate || activeTimelineAccount.earliestSampleTime || '暂无历史作品采样'} (最早观测样本，非账号注册时间)
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">最近数据观测时间:</span>
-                <span className="font-semibold text-slate-700 font-mono">
-                  {activeTimelineAccount.lastSyncedAt || '暂无'}
-                </span>
-              </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <input placeholder="粉丝体量（留空记为未知）" value={addForm.fans} onChange={e => setAddForm({ ...addForm, fans: e.target.value })} className={FIELD_CLS} />
+              <input type="number" placeholder="中位互动数（留空记为 0）" value={addForm.median} onChange={e => setAddForm({ ...addForm, median: e.target.value })} className={FIELD_CLS} />
             </div>
-
-            {/* External Gemini Subscription Report Import / Handoff */}
-            <div className="p-3.5 bg-indigo-50/50 border border-indigo-100 rounded-xl space-y-2 text-xs">
-              <span className="font-bold text-indigo-900 flex items-center space-x-1">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Gemini 订阅深度拆解报告 / 观察笔记</span>
-              </span>
-              <p className="text-[11px] text-indigo-800/80 leading-relaxed">
-                无需付费 API。使用外部 Gemini 订阅分析账号作品后，粘贴分析笔记，严格区分「事实陈述」与「策略推论」：
-              </p>
-              <textarea
-                value={geminiReportInput || (activeTimelineAccount as any).geminiReportNotes || ''}
-                onChange={(e) => setGeminiReportInput(e.target.value)}
-                placeholder="例如：\n[事实陈述]：近7日发布4条关于AI工具的短视频，点赞中位数为2300...\n[策略推论]：该博主主要通过前3秒痛点设问拉高完播率..."
-                rows={4}
-                className="w-full p-2 bg-white border border-indigo-200 rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-500 resize-none font-sans"
-              />
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (!geminiReportInput.trim()) return;
-                    try {
-                      await api.updateBenchmark(activeTimelineAccount.id, {
-                        ...activeTimelineAccount,
-                        geminiReportNotes: geminiReportInput.trim()
-                      } as any);
-                      alert('✅ 拆解报告已成功保存至账号档案');
-                    } catch (e: any) {
-                      alert('保存失败: ' + e.message);
-                    }
-                  }}
-                  className="px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium"
-                >
-                  保存拆解报告
-                </button>
-              </div>
+            <input placeholder="内容垂直方向 (可选)" value={addForm.direction} onChange={e => setAddForm({ ...addForm, direction: e.target.value })} className={FIELD_CLS} />
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setAddOpen(false)} className="px-3 py-1.5 bg-surface-subtle text-secondary rounded-lg font-medium">取消</button>
+              <button type="submit" className="px-4 py-1.5 btn-primary font-medium">确认添加</button>
             </div>
+          </form>
+        </Modal>
+      )}
 
-            <div className="flex justify-end pt-1">
+      {snapAcc && (
+        <Modal title={`粉丝快照采集 · ${snapAcc.name}`} onClose={() => setSnapAcc(null)}>
+          <p className="text-xs text-muted">两期快照展示有界变动；采集失败时保留上一有效值，绝不伪造趋势。</p>
+          <form onSubmit={handleSaveSnap} className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-2.5">
+              <select value={snap.source} onChange={e => setSnap({ ...snap, source: e.target.value as any })} className={FIELD_CLS}>
+                <option value="manual">手动录入</option><option value="tikhub">TikHub 采集</option>
+              </select>
+              <select value={snap.precision} onChange={e => setSnap({ ...snap, precision: e.target.value as any })} className={FIELD_CLS}>
+                <option value="approximate">约数 (如 50万)</option><option value="exact">精确</option>
+                <option value="unknown">未知</option><option value="error">采集失败 (保留前值)</option>
+              </select>
+            </div>
+            {snap.precision !== 'error'
+              ? <input required placeholder="粉丝数文本（如 52.3万、12000）" value={snap.raw} onChange={e => setSnap({ ...snap, raw: e.target.value })} className={FIELD_CLS} />
+              : <input required placeholder="采集失败原因" value={snap.error} onChange={e => setSnap({ ...snap, error: e.target.value })} className="w-full px-3 py-2 border border-strong rounded-lg text-danger bg-danger/10" />}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setSnapAcc(null)} className="px-3 py-1.5 bg-surface-subtle text-secondary rounded-lg font-medium">取消</button>
+              <button type="submit" disabled={savingSnap} className="px-4 py-1.5 btn-primary font-medium">{savingSnap ? '保存中...' : '录入快照'}</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {reportAcc && (
+        <Modal wide title={`账号样本分析报告 · ${reportAcc.name}`} sub={`平台: ${reportAcc.platform} | 粉丝体量: ${reportAcc.fansCount}`} onClose={() => setReportAcc(null)}>
+          <div className="p-3 bg-surface-subtle border border-subtle rounded-xl space-y-1 text-xs">
+            <div className="flex justify-between"><span className="text-muted">已观测作品数:</span><strong className="tabular-nums text-primary">{reportAcc.works?.length || reportAcc.worksCount || 0} 篇</strong></div>
+            <div className="flex justify-between"><span className="text-muted">最早观测样本:</span><span className="font-mono text-secondary">{reportAcc.earliestSampleDate || reportAcc.earliestSampleTime || '暂无采样'} (非注册时间)</span></div>
+            <div className="flex justify-between"><span className="text-muted">最近观测时间:</span><span className="tabular-nums text-secondary">{reportAcc.lastSyncedAt || '暂无'}</span></div>
+          </div>
+          <div className="p-3 bg-surface-subtle border border-subtle rounded-xl space-y-2 text-xs">
+            <span className="font-bold text-accent flex items-center gap-1"><Sparkles className="w-3.5 h-3.5 text-accent" />Gemini 订阅深度拆解报告 / 观察笔记</span>
+            <textarea rows={4} value={reportInput} onChange={e => setReportInput(e.target.value)} placeholder="[事实陈述]：...\n[策略推论]：..." className="w-full p-2 bg-surface-subtle border border-strong rounded-lg text-xs text-primary resize-none" />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setReportAcc(null)} className="px-3 py-1 bg-surface-subtle text-secondary rounded-lg font-medium">关闭</button>
               <button
                 type="button"
-                onClick={() => setActiveTimelineAccount(null)}
-                className="px-4 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium text-xs"
-              >
-                关闭
-              </button>
+                onClick={async () => {
+                  if (!reportInput.trim()) return;
+                  try { await api.updateBenchmark(reportAcc.id, { ...reportAcc, geminiReportNotes: reportInput.trim() }); onRefreshAccounts(); alert('✅ 已保存至账号档案'); }
+                  catch (e: any) { alert('保存失败: ' + e.message); }
+                }}
+                className="px-3 py-1 btn-primary font-medium"
+              >保存拆解报告</button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

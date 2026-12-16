@@ -1,25 +1,7 @@
+import { PageHeader } from './ui/PageHeader';
 import React, { useState, useEffect } from 'react';
-import {
-  PenTool,
-  Sparkles,
-  Copy,
-  Check,
-  RefreshCw,
-  Wand2,
-  Trash2,
-  Save,
-  CheckCircle2,
-  Flame,
-  Zap,
-  ListChecks,
-  ChevronRight,
-  Download,
-  Share2,
-  FileCheck,
-  Leaf,
-  Layers
-} from 'lucide-react';
-import { Topic, Post, PersonaProfile, KpiStats } from '../types';
+import { PenTool, Sparkles, Copy, Check, Wand2, Save, CheckCircle2, Zap, Leaf, Layers } from 'lucide-react';
+import { Topic, PersonaProfile } from '../types';
 import { api } from '../api';
 
 interface PostStudioProps {
@@ -32,636 +14,235 @@ interface PostStudioProps {
   onGoToMatrix?: (data: { title: string; content: string }) => void;
 }
 
+const POLISH_PRESETS: Array<[string, string]> = [
+  ['更犀利点', '把语气改得更辛辣直接，砍掉任何废话，增强反差感'],
+  ['小红书精排版', '改写成小红书风格，段落极短，适当加入高频emoji和标签，视觉更吸引人'],
+  ['强化互动CTA', '在文末强化金句总结，并设计一个引发强烈评论欲望的高互动提问'],
+];
+
 export const PostStudio: React.FC<PostStudioProps> = ({
-  topics,
-  activeTopicId,
-  onRefreshTopics,
-  onRefreshKpi,
-  persona,
-  kpiStats,
-  onGoToMatrix,
+  topics, activeTopicId, onRefreshTopics, onRefreshKpi, persona, kpiStats, onGoToMatrix,
 }) => {
-  // Mode switcher: 'studio' | 'batch'
   const [viewMode, setViewMode] = useState<'studio' | 'batch'>('studio');
+  const accepted = topics.filter(t => t.status !== 'rejected');
+  const [selectedId, setSelectedId] = useState(activeTopicId || accepted[0]?.id || '');
+  const current = accepted.find(t => t.id === selectedId) || accepted[0] || null;
 
-  // Studio Mode State
-  const acceptedTopics = topics.filter((t) => t.status !== 'rejected');
-  const [selectedTopicId, setSelectedTopicId] = useState<string>(
-    activeTopicId || acceptedTopics[0]?.id || ''
-  );
-  const currentTopic = acceptedTopics.find((t) => t.id === selectedTopicId) || acceptedTopics[0] || null;
+  const [busy, setBusy] = useState({ gen: false, polish: false, clean: false, batch: false });
+  const [flags, setFlags] = useState({ aiTone: false, copied: false, saved: false });
+  const [post, setPost] = useState({ id: null as string | null, title: '', candidateTitles: [] as string[], content: '', tags: [] as string[] });
+  const [batchIds, setBatchIds] = useState<string[]>([]);
+  const [autoClean, setAutoClean] = useState(true);
 
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [isPolishing, setIsPolishing] = useState(false);
-  const [isCleaningAiTone, setIsCleaningAiTone] = useState(false);
-  const [aiToneSuccess, setAiToneSuccess] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  useEffect(() => { if (activeTopicId) setSelectedId(activeTopicId); }, [activeTopicId]);
 
-  // Active Post editing
-  const [currentTitle, setCurrentTitle] = useState('');
-  const [candidateTitles, setCandidateTitles] = useState<string[]>([]);
-  const [content, setContent] = useState('');
-  const [tags, setTags] = useState<string[]>([]);
-  const [activePostId, setActivePostId] = useState<string | null>(null);
-
-  // Batch Mode State
-  const [selectedBatchTopicIds, setSelectedBatchTopicIds] = useState<string[]>([]);
-  const [isBatchRunning, setIsBatchRunning] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
-  const [autoCleanAiTone, setAutoCleanAiTone] = useState(true);
-
-  // Sync topic when activeTopicId prop changes
   useEffect(() => {
-    if (activeTopicId) {
-      setSelectedTopicId(activeTopicId);
-    }
-  }, [activeTopicId]);
+    if (!current) return;
+    api.getPosts().then(list => {
+      const p = list.find(x => x.topicId === current.id);
+      setPost(p
+        ? { id: p.id, title: p.title, candidateTitles: p.candidateTitles || [p.title], content: p.content, tags: p.tags || [] }
+        : { id: null, title: current.title, candidateTitles: [current.title], content: '', tags: ['爆款认知', '干货复盘', '超级个体'] });
+    }).catch(console.error);
+  }, [current?.id]);
 
-  // Load existing post if topic already generated
-  useEffect(() => {
-    const fetchExistingPost = async () => {
-      if (!currentTopic) return;
-      try {
-        const posts = await api.getPosts();
-        const post = posts.find((p) => p.topicId === currentTopic.id);
-        if (post) {
-          setActivePostId(post.id);
-          setCurrentTitle(post.title);
-          setCandidateTitles(post.candidateTitles || [post.title]);
-          setContent(post.content);
-          setTags(post.tags || []);
-        } else {
-          setActivePostId(null);
-          setCurrentTitle(currentTopic.title);
-          setCandidateTitles([currentTopic.title]);
-          setContent('');
-          setTags(['爆款认知', '干货复盘', '超级个体']);
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    };
-    fetchExistingPost();
-  }, [currentTopic?.id]);
+  const flash = (k: keyof typeof flags, ms = 2000) => {
+    setFlags(f => ({ ...f, [k]: true }));
+    setTimeout(() => setFlags(f => ({ ...f, [k]: false })), ms);
+  };
 
-  // Generate single post
-  const handleGenerateSingle = async () => {
-    if (!currentTopic) return;
-    setIsGenerating(true);
+  const handleGenerate = async () => {
+    if (!current) return;
+    setBusy(b => ({ ...b, gen: true }));
     try {
-      const res = await api.generatePost(currentTopic.id);
-      if (res.post) {
-        setActivePostId(res.post.id);
-        setCurrentTitle(res.post.title);
-        setCandidateTitles(res.post.candidateTitles || [res.post.title]);
-        setContent(res.post.content);
-        setTags(res.post.tags || []);
+      const { post: p } = await api.generatePost(current.id);
+      if (p) {
+        setPost({ id: p.id, title: p.title, candidateTitles: p.candidateTitles || [p.title], content: p.content, tags: p.tags || [] });
         onRefreshTopics();
         onRefreshKpi();
       }
-    } catch (err: any) {
-      alert(err.message || '生成文案失败，请检查 Gemini API 配置');
-    } finally {
-      setIsGenerating(false);
-    }
+    } catch (err: any) { alert(err.message || '生成文案失败，请检查 Gemini API 配置'); }
+    finally { setBusy(b => ({ ...b, gen: false })); }
   };
 
-  // Polish post
-  const handlePolish = async (instruction: string) => {
-    if (!content.trim()) return;
-    setIsPolishing(true);
+  const handleTransform = async (mode: 'polish' | 'clean', prompt?: string) => {
+    if (!post.content.trim()) return;
+    setBusy(b => ({ ...b, [mode]: true }));
     try {
-      const res = await api.polishPost(content, instruction);
+      const res = mode === 'polish' ? await api.polishPost(post.content, prompt || '') : await api.cleanWithLessAiTone(post.content);
       if (res.polished) {
-        setContent(res.polished);
-        if (activePostId) {
-          await api.updatePost(activePostId, { content: res.polished });
-        }
+        setPost(s => ({ ...s, content: res.polished }));
+        if (post.id) await api.updatePost(post.id, { content: res.polished });
+        if (mode === 'clean') flash('aiTone', 3500);
       }
-    } catch (err: any) {
-      alert(err.message || '润色失败');
-    } finally {
-      setIsPolishing(false);
-    }
+    } catch (err: any) { alert(err.message || '处理失败'); }
+    finally { setBusy(b => ({ ...b, [mode]: false })); }
   };
 
-  // Clean AI Tone using lieflat-less-ai-tone Skill
-  const handleCleanAiTone = async () => {
-    if (!content.trim()) return;
-    setIsCleaningAiTone(true);
+  const handleSave = async () => {
     try {
-      const res = await api.cleanWithLessAiTone(content);
-      if (res.polished) {
-        setContent(res.polished);
-        if (activePostId) {
-          await api.updatePost(activePostId, { content: res.polished });
-        }
-        setAiToneSuccess(true);
-        setTimeout(() => setAiToneSuccess(false), 3500);
-      }
-    } catch (err: any) {
-      alert(err.message || '去 AI 味改写失败');
-    } finally {
-      setIsCleaningAiTone(false);
-    }
-  };
-
-  // Copy to clipboard
-  const handleCopy = () => {
-    const fullText = `${currentTitle}\n\n${content}\n\n${tags.map((t) => `#${t}`).join(' ')}`;
-    navigator.clipboard.writeText(fullText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  // Save manual post edits
-  const handleSavePost = async () => {
-    if (!activePostId) {
-      // Create new post record
-      try {
-        const created = await api.updatePost('new', {
-          topicId: currentTopic?.id,
-          title: currentTitle,
-          candidateTitles,
-          content,
-          tags,
-          status: 'completed',
-        });
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 2000);
+      if (!post.id) {
+        await api.updatePost('new', { topicId: current?.id, title: post.title, candidateTitles: post.candidateTitles, content: post.content, tags: post.tags, status: 'completed' });
         onRefreshKpi();
-      } catch (e) {
-        console.error(e);
+      } else {
+        await api.updatePost(post.id, { title: post.title, content: post.content, tags: post.tags });
       }
-      return;
-    }
+      flash('saved');
+    } catch (e) { console.error(e); }
+  };
+
+  const handleBatch = async () => {
+    if (!batchIds.length) return alert('请勾选至少一个选题！');
+    setBusy(b => ({ ...b, batch: true }));
     try {
-      await api.updatePost(activePostId, {
-        title: currentTitle,
-        content,
-        tags,
-      });
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2000);
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  // Batch toggle
-  const toggleBatchTopic = (id: string) => {
-    setSelectedBatchTopicIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  };
-
-  const selectAllBatchTopics = () => {
-    setSelectedBatchTopicIds(acceptedTopics.map((t) => t.id));
-  };
-
-  // Run batch pipeline
-  const handleRunBatchPipeline = async () => {
-    if (selectedBatchTopicIds.length === 0) {
-      alert('请勾选至少一个选题！');
-      return;
-    }
-    setIsBatchRunning(true);
-    setBatchProgress({ current: 0, total: selectedBatchTopicIds.length });
-
-    try {
-      await api.batchGeneratePosts(selectedBatchTopicIds, autoCleanAiTone);
+      await api.batchGeneratePosts(batchIds, autoClean);
       onRefreshTopics();
       onRefreshKpi();
-      alert(`🎉 恭喜！批量流水线已成功生产完成，今日 KPI 达成数已自动累计！`);
-      setSelectedBatchTopicIds([]);
-    } catch (err: any) {
-      alert(err.message || '批量生产失败，请检查 Gemini API 配置');
-    } finally {
-      setIsBatchRunning(false);
-    }
+      alert('🎉 批量流水线已生产完成，今日 KPI 已累计！');
+      setBatchIds([]);
+    } catch (err: any) { alert(err.message || '批量生产失败'); }
+    finally { setBusy(b => ({ ...b, batch: false })); }
   };
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      {/* Top Banner & Mode Switcher */}
-      <div className="p-6 rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950/20 to-slate-900 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center space-x-2 text-indigo-400 text-xs font-semibold uppercase tracking-wider mb-1">
-            <PenTool className="w-4 h-4" />
-            <span>模块四：爆款文案生成与流水线</span>
-          </div>
-          <h2 className="text-xl font-bold text-white tracking-tight">
-            行文思路 + 个人口吻DNA ➔ 每日 20 篇高频工业化产出
-          </h2>
-          <p className="text-xs text-slate-400 mt-1 max-w-2xl">
-            提供两种生产方式：精细打磨单篇的【工坊模式】，以及一口气勾选批量全自动化生成的【极速流水线模式】。
-          </p>
+    <div className="studio-page">
+      <PageHeader eyebrow="内容精修 · 写作流水线" title="爆款文案生成与精修"
+        description="沿用选题思路与个人口吻逐篇打磨，或批量生成每日 20 篇文案。">
+        <div className="segments">
+          <button onClick={() => setViewMode('studio')} aria-pressed={viewMode === 'studio'} className="segment"><PenTool className="w-3.5 h-3.5" />单篇精修工坊</button>
+          <button onClick={() => setViewMode('batch')} aria-pressed={viewMode === 'batch'} className="segment"><Zap className="w-3.5 h-3.5 text-accent" />极速批量流水线</button>
         </div>
+      </PageHeader>
 
-        {/* Mode Switch Tabs */}
-        <div className="flex items-center p-1 bg-slate-950 rounded-xl border border-slate-800 self-start md:self-center">
-          <button
-            onClick={() => setViewMode('studio')}
-            className={`px-4 py-2 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition ${
-              viewMode === 'studio'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <PenTool className="w-3.5 h-3.5" />
-            <span>单篇精修工坊</span>
-          </button>
-          <button
-            onClick={() => setViewMode('batch')}
-            className={`px-4 py-2 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition ${
-              viewMode === 'batch'
-                ? 'bg-gradient-to-r from-amber-500 to-indigo-600 text-white shadow-sm font-bold'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <Zap className="w-3.5 h-3.5 text-amber-300" />
-            <span>极速批量流水线 (冲刺20篇)</span>
-          </button>
-        </div>
-      </div>
-
-      {/* VIEW 1: STUDIO MODE */}
-      {viewMode === 'studio' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left Context: Selected Topic & Outline Outline Summary (4 cols) */}
-          <div className="lg:col-span-4 space-y-4">
-            <div className="p-4 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-4">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                <span className="text-xs font-bold text-slate-300">切换撰写选题</span>
-                <span className="text-[11px] text-slate-500">{acceptedTopics.length} 篇备选</span>
+      {viewMode === 'studio' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-4 p-4 panel space-y-3.5 h-fit">
+            <div className="flex justify-between text-xs pb-2 border-b border-subtle"><span className="font-bold text-secondary">切换撰写选题</span><span className="text-muted">{accepted.length} 篇备选</span></div>
+            <select value={selectedId} onChange={e => setSelectedId(e.target.value)} className="field font-medium">
+              {accepted.map(t => <option key={t.id} value={t.id}>{t.status === 'generated' ? '已生成 · ' : '待生成 · '}{t.title}</option>)}
+            </select>
+            {current && (
+              <div className="p-3.5 rounded-xl bg-surface-subtle border border-subtle space-y-2.5 text-xs">
+                <div className="font-bold text-primary">{current.selectedOutline?.name || '默认大纲'}</div>
+                <div className="p-2 bg-surface rounded-lg border border-subtle text-muted">
+                  <span className="text-secondary font-semibold block text-[11px]">开篇 Hook：</span>
+                  <p className="text-[11px] line-clamp-3">{current.selectedOutline?.hook || current.angleHook}</p>
+                </div>
+                {current.selectedOutline?.points?.length ? (
+                  <div className="p-2 bg-surface rounded-lg border border-subtle text-muted">
+                    <span className="text-secondary font-semibold block text-[11px]">核心要点：</span>
+                    <ul className="text-[11px] list-disc list-inside space-y-0.5">{current.selectedOutline.points.map((pt, i) => <li key={i} className="line-clamp-2">{pt}</li>)}</ul>
+                  </div>
+                ) : null}
+                <div className="pt-1.5 border-t border-subtle flex justify-between text-[11px] text-muted">
+                  <span>注入口吻：</span><span className="text-secondary font-medium truncate max-w-[150px]">{persona?.toneStyle || '极度凝练犀利'}</span>
+                </div>
               </div>
+            )}
+            <button onClick={handleGenerate} disabled={busy.gen || !current} className="w-full py-2.5 disabled:opacity-50 btn-primary">
+              <Sparkles className={`w-4 h-4 ${busy.gen ? 'animate-spin' : ''}`} />{busy.gen ? 'Gemini 正在模仿口吻撰写...' : '开始生成正文文案'}
+            </button>
+          </div>
 
-              {/* Topic Select Dropdown */}
-              <select
-                value={selectedTopicId}
-                onChange={(e) => setSelectedTopicId(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
-              >
-                {acceptedTopics.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.status === 'generated' ? '✅ ' : '⏳ '} {t.title}
-                  </option>
-                ))}
-              </select>
-
-              {currentTopic && (
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800/80 space-y-3 text-xs">
-                  <div>
-                    <span className="text-[10px] text-indigo-400 font-mono uppercase tracking-wider block">
-                      确认的行文大纲
-                    </span>
-                    <h4 className="font-bold text-slate-200 text-xs mt-1">
-                      {currentTopic.selectedOutline?.name || '默认大纲'}
-                    </h4>
-                  </div>
-
-                  <div className="space-y-1.5 text-slate-400">
-                    <div className="p-2 bg-slate-900/60 rounded-lg border border-slate-800/60">
-                      <span className="text-indigo-400 font-semibold block text-[11px]">前3秒开篇 Hook：</span>
-                      <p className="text-[11px] mt-0.5 line-clamp-3">
-                        {currentTopic.selectedOutline?.hook || currentTopic.angleHook}
-                      </p>
-                    </div>
-
-                    <div className="p-2 bg-slate-900/60 rounded-lg border border-slate-800/60">
-                      <span className="text-emerald-400 font-semibold block text-[11px]">核心论述要点：</span>
-                      <ul className="text-[11px] space-y-1 mt-1 list-disc list-inside">
-                        {currentTopic.selectedOutline?.points?.map((pt, i) => (
-                          <li key={i} className="line-clamp-2">
-                            {pt}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-
-                  {/* Persona Indicator */}
-                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500">
-                    <span>注入口吻：</span>
-                    <span className="text-amber-400/90 font-medium truncate max-w-[150px]">
-                      {persona?.toneStyle || '极度凝练犀利'}
-                    </span>
-                  </div>
+          <div className="lg:col-span-8 p-5 panel space-y-4">
+            <div className="space-y-2">
+              <div className="flex justify-between text-xs"><span className="font-semibold text-secondary">备选爆款标题：</span><span className="text-muted tabular-nums">字数: {post.content.length}</span></div>
+              {post.candidateTitles.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {post.candidateTitles.map((t, i) => (
+                    <button key={i} onClick={() => setPost(s => ({ ...s, title: t }))} className={`px-2.5 py-1 rounded-lg text-xs border ${post.title === t ? 'bg-accent-soft border-accent text-accent font-bold' : 'bg-surface-subtle border-subtle text-muted hover:border-strong'}`}>{t}</button>
+                  ))}
                 </div>
               )}
-
-              {/* Action Trigger */}
-              <button
-                onClick={handleGenerateSingle}
-                disabled={isGenerating || !currentTopic}
-                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-indigo-600 via-indigo-500 to-emerald-500 hover:from-indigo-500 hover:to-emerald-400 text-white text-xs font-semibold shadow-lg shadow-indigo-500/20 flex items-center justify-center space-x-2 transition disabled:opacity-50"
-              >
-                <Sparkles className={`w-4 h-4 ${isGenerating ? 'animate-spin' : ''}`} />
-                <span>{isGenerating ? 'Gemini 3.8 Flash 正在模仿口吻撰写...' : '开始生成正文文案'}</span>
-              </button>
+              <input value={post.title} onChange={e => setPost(s => ({ ...s, title: e.target.value }))} placeholder="标题..." className="w-full px-4 py-2.5 bg-surface-subtle border border-strong rounded-lg text-sm font-bold text-primary" />
             </div>
-          </div>
 
-          {/* Right Content Editor (8 cols) */}
-          <div className="lg:col-span-8 space-y-4">
-            <div className="p-6 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-5">
-              {/* Header Title & Candidate Titles */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-300">
-                    备选爆款标题（点击直接选用）：
-                  </label>
-                  <span className="text-[11px] text-slate-500 font-mono">
-                    字数: {content.length} 字
-                  </span>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-secondary">正文内容：</span>
+                  {flags.aiTone && <span className="flex items-center gap-1 text-[11px] text-success bg-success/10 border border-subtle px-2 py-0.5 rounded-full"><CheckCircle2 className="w-3 h-3" />去AI味净化完成</span>}
                 </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto">
+                  <button onClick={() => handleTransform('clean')} disabled={busy.clean || !post.content} className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap flex items-center gap-1 border disabled:opacity-40 ${flags.aiTone ? 'bg-success/10 text-success border-subtle' : 'bg-surface-subtle hover:bg-surface-hover text-accent border-subtle'}`}>
+                    <Leaf className={`w-3 h-3 ${busy.clean ? 'animate-spin' : ''}`} />{busy.clean ? '净化中...' : '躺平·去AI味'}
+                  </button>
+                  <Wand2 className="w-3 h-3 text-secondary shrink-0" />
+                  {POLISH_PRESETS.map(([lbl, pr]) => (
+                    <button key={lbl} onClick={() => handleTransform('polish', pr)} disabled={busy.polish || !post.content} className="px-2.5 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary text-[11px] whitespace-nowrap disabled:opacity-40">{lbl}</button>
+                  ))}
+                </div>
+              </div>
+              <textarea rows={14} value={post.content} onChange={e => setPost(s => ({ ...s, content: e.target.value }))} placeholder="文案正文将在此生成，可随时编辑..." className="w-full p-4 bg-surface-subtle border border-strong rounded-lg text-xs sm:text-sm text-primary leading-relaxed whitespace-pre-wrap" />
+            </div>
 
-                {candidateTitles.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {candidateTitles.map((title, idx) => (
-                      <button
-                        key={idx}
-                        onClick={() => setCurrentTitle(title)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border text-left transition ${
-                          currentTitle === title
-                            ? 'bg-indigo-600/25 border-indigo-500 text-indigo-300 font-bold'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        {title}
-                      </button>
-                    ))}
-                  </div>
+            <input value={post.tags.join(' ')} onChange={e => setPost(s => ({ ...s, tags: e.target.value.split(/\s+/).filter(Boolean) }))} placeholder="话题标签（空格分隔）" className="w-full px-3 py-1.5 bg-surface-subtle border border-strong rounded-lg text-xs text-primary tabular-nums" />
+
+            <div className="pt-3 border-t border-subtle flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button onClick={() => { navigator.clipboard.writeText(`${post.title}\n\n${post.content}\n\n${post.tags.map(t => `#${t}`).join(' ')}`); flash('copied'); }} disabled={!post.content} className="px-3.5 py-2 rounded-lg bg-surface-subtle hover:bg-surface-hover text-primary text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40">
+                  {flags.copied ? <><Check className="w-3.5 h-3.5 text-success" />已复制</> : <><Copy className="w-3.5 h-3.5" />复制全文</>}
+                </button>
+                <button onClick={handleSave} disabled={!post.content} className="px-3.5 py-2 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40">
+                  {flags.saved ? <><Check className="w-3.5 h-3.5 text-success" />已保存</> : <><Save className="w-3.5 h-3.5" />保存修改</>}
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                {onGoToMatrix && (
+                  <button onClick={() => onGoToMatrix({ title: post.title, content: post.content })} disabled={!post.content} className="px-4 py-2 disabled:opacity-40 btn-secondary">
+                    <Layers className="w-4 h-4 text-secondary" />全矩阵分发
+                  </button>
                 )}
-
-                <input
-                  type="text"
-                  value={currentTitle}
-                  onChange={(e) => setCurrentTitle(e.target.value)}
-                  placeholder="标题..."
-                  className="w-full px-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm font-bold text-white focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-
-              {/* Main Content Textarea */}
-              <div className="space-y-2">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-center space-x-2">
-                    <label className="text-xs font-semibold text-slate-300">正文内容：</label>
-                    {aiToneSuccess && (
-                      <span className="flex items-center space-x-1 text-[10px] text-emerald-400 bg-emerald-950/80 border border-emerald-500/40 px-2 py-0.5 rounded-full animate-fade-in font-medium">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                        <span>已按 lieflat-less-ai-tone 11项规则净化完成（信息守恒）</span>
-                      </span>
-                    )}
-                  </div>
-                  {/* AI Quick Polish Pills & Skill */}
-                  <div className="flex items-center space-x-1.5 overflow-x-auto pb-1">
-                    {/* Embedded lieflat-less-ai-tone Skill Action */}
-                    <button
-                      onClick={handleCleanAiTone}
-                      disabled={isCleaningAiTone || !content}
-                      className={`px-3 py-1 rounded-lg text-[10px] font-bold whitespace-nowrap transition flex items-center space-x-1.5 shadow-sm border disabled:opacity-40 ${
-                        aiToneSuccess
-                          ? 'bg-emerald-600 text-white border-emerald-500 shadow-emerald-500/20'
-                          : 'bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border-emerald-500/40 hover:border-emerald-400'
-                      }`}
-                      title="调用 lieflat-less-ai-tone Skill（基于 283 万字实测语料的 11 项白名单规则去味，严格守恒信息，不增不减）"
-                    >
-                      <Leaf className={`w-3 h-3 ${isCleaningAiTone ? 'animate-spin' : 'text-emerald-400'}`} />
-                      <span>{isCleaningAiTone ? '正在去AI味净化...' : '🍃 躺平·去AI味'}</span>
-                      <span className="text-[9px] bg-emerald-800/80 text-emerald-200 px-1 py-0.5 rounded font-mono">Skill</span>
-                    </button>
-
-                    <span className="text-[10px] text-slate-500 ml-1 mr-0.5 flex items-center space-x-0.5">
-                      <Wand2 className="w-3 h-3 text-indigo-400" />
-                    </span>
-                    <button
-                      onClick={() => handlePolish('把语气改得更辛辣直接，砍掉任何废话，增强反差感')}
-                      disabled={isPolishing || !content}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] whitespace-nowrap transition disabled:opacity-40"
-                    >
-                      ⚡ 更犀利点
-                    </button>
-                    <button
-                      onClick={() => handlePolish('改写成小红书风格，段落极短，适当加入高频emoji和标签，视觉更吸引人')}
-                      disabled={isPolishing || !content}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] whitespace-nowrap transition disabled:opacity-40"
-                    >
-                      📕 小红书精排版
-                    </button>
-                    <button
-                      onClick={() => handlePolish('在文末强化金句总结，并设计一个引发强烈评论欲望的高互动提问')}
-                      disabled={isPolishing || !content}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] whitespace-nowrap transition disabled:opacity-40"
-                    >
-                      💬 强化互动CTA
-                    </button>
-                  </div>
-                </div>
-
-                <textarea
-                  rows={14}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder="文案正文将在此生成，您也可以随时直接编辑..."
-                  className="w-full p-4 bg-slate-950 border border-slate-800 rounded-xl text-xs sm:text-sm text-slate-200 font-sans focus:outline-none focus:border-indigo-500 leading-relaxed whitespace-pre-wrap selection:bg-indigo-600"
-                />
-              </div>
-
-              {/* Tags Editor */}
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1.5">
-                  推荐话题标签：
-                </label>
-                <div className="flex items-center space-x-2">
-                  <input
-                    type="text"
-                    value={tags.join(' ')}
-                    onChange={(e) => setTags(e.target.value.split(/\s+/).filter(Boolean))}
-                    className="flex-1 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-indigo-400 font-mono focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-              </div>
-
-              {/* Action Toolbar */}
-              <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
-                <div className="flex items-center space-x-2">
-                  <button
-                    onClick={handleCopy}
-                    disabled={!content}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center space-x-1.5 transition disabled:opacity-40"
-                  >
-                    {copied ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span className="text-emerald-400">已复制全文</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>一键复制全文</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    onClick={handleSavePost}
-                    disabled={!content}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center space-x-1.5 transition disabled:opacity-40"
-                  >
-                    {saveSuccess ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span className="text-emerald-400">已保存修改</span>
-                      </>
-                    ) : (
-                      <>
-                        <Save className="w-3.5 h-3.5" />
-                        <span>保存修改</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                <div className="flex items-center space-x-2">
-                  {onGoToMatrix && (
-                    <button
-                      onClick={() => onGoToMatrix({ title: currentTitle, content })}
-                      disabled={!content}
-                      className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 via-indigo-600 to-indigo-700 hover:opacity-95 text-white text-xs font-bold shadow-lg shadow-purple-500/20 flex items-center space-x-1.5 transition disabled:opacity-40"
-                      title="一键将本文案分发转化为公众号、视频号、抖音、小红书、推特全套物料"
-                    >
-                      <Layers className="w-4 h-4 text-purple-300" />
-                      <span>全矩阵分发 (一鱼多吃) 🚀</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={handleSavePost}
-                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-400 text-white text-xs font-bold shadow-lg shadow-emerald-500/20 flex items-center space-x-1.5 transition"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>定稿！计入今日 KPI 🎯</span>
-                  </button>
-                </div>
+                <button onClick={handleSave} className="px-4 py-2 btn-primary">
+                  <CheckCircle2 className="w-4 h-4" />定稿！计入 KPI
+                </button>
               </div>
             </div>
           </div>
         </div>
-      )}
-
-      {/* VIEW 2: BATCH PIPELINE MODE (Daily 20 Posts Booster!) */}
-      {viewMode === 'batch' && (
-        <div className="space-y-6">
-          <div className="p-6 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center space-x-2">
-                  <Zap className="w-5 h-5 text-amber-400" />
-                  <span>极速流水线：一键批量产出今日 20 篇帖子</span>
-                </h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  勾选待生成的选题列表，Gemini 将并发自动构思思路 + 注入您的历史口吻完成全文撰写，完成后自动累计至今日 KPI。
-                </p>
-              </div>
-
-              <div className="flex items-center space-x-2">
-                <button
-                  onClick={selectAllBatchTopics}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition"
-                >
-                  全选入选选题 ({acceptedTopics.length})
-                </button>
-                <button
-                  onClick={() => setSelectedBatchTopicIds([])}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-400 transition"
-                >
-                  清空选择
-                </button>
-              </div>
+      ) : (
+        <div className="p-5 panel space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-primary flex items-center gap-2"><Zap className="w-5 h-5 text-accent" />极速流水线：批量产出今日帖子</h3>
+              <p className="text-xs text-muted mt-0.5">勾选选题并发构思 + 注入个人口吻撰写，完成后自动累计 KPI。</p>
             </div>
-
-            {/* Batch Action Bar */}
-            <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="text-xs text-slate-300">
-                  已选择 <strong className="text-amber-400 text-sm">{selectedBatchTopicIds.length}</strong> 个选题
-                </span>
-                <span className="text-xs text-slate-500">|</span>
-                <span className="text-xs text-slate-400">
-                  今日当前进度: {kpiStats?.completedCount || 0} / {kpiStats?.target || 20} 篇
-                </span>
-                <span className="text-xs text-slate-500 hidden sm:inline">|</span>
-                <label className="flex items-center space-x-1.5 cursor-pointer text-xs text-slate-300 bg-emerald-950/40 hover:bg-emerald-950/70 border border-emerald-500/30 px-2.5 py-1 rounded-lg transition select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoCleanAiTone}
-                    onChange={(e) => setAutoCleanAiTone(e.target.checked)}
-                    className="rounded border-emerald-700 text-emerald-500 focus:ring-0 focus:ring-offset-0 bg-slate-900"
-                  />
-                  <Leaf className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-[11px] text-emerald-300 font-medium">自动应用 lieflat-less-ai-tone 去AI味 (283万字语料规则)</span>
-                </label>
-              </div>
-
-              <button
-                onClick={handleRunBatchPipeline}
-                disabled={isBatchRunning || selectedBatchTopicIds.length === 0}
-                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-indigo-600 to-emerald-500 hover:opacity-95 text-white text-xs font-bold shadow-lg shadow-indigo-500/20 flex items-center space-x-2 transition disabled:opacity-40"
-              >
-                <Zap className={`w-4 h-4 ${isBatchRunning ? 'animate-bounce' : ''}`} />
-                <span>
-                  {isBatchRunning
-                    ? `正在批量生产中 (${batchProgress.current}/${batchProgress.total})...`
-                    : `一键启动批量生产 (${selectedBatchTopicIds.length}篇)`}
-                </span>
-              </button>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setBatchIds(accepted.map(t => t.id))} className="px-3 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-xs text-primary">全选 ({accepted.length})</button>
+              <button onClick={() => setBatchIds([])} className="px-3 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-xs text-muted">清空</button>
             </div>
-
-            {/* Topics Checkbox Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[520px] overflow-y-auto pr-1">
-              {acceptedTopics.map((topic) => {
-                const isSelected = selectedBatchTopicIds.includes(topic.id);
-                const isDone = topic.status === 'generated';
-
-                return (
-                  <div
-                    key={topic.id}
-                    onClick={() => toggleBatchTopic(topic.id)}
-                    className={`p-3.5 rounded-xl border text-xs cursor-pointer transition flex items-start space-x-3 ${
-                      isSelected
-                        ? 'bg-indigo-950/40 border-indigo-500'
-                        : 'bg-slate-950/40 border-slate-800 hover:border-slate-700'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      onChange={() => {}}
-                      className="mt-0.5 rounded border-slate-700 text-indigo-600 focus:ring-0 focus:ring-offset-0 bg-slate-900"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between text-[10px] mb-1">
-                        <span className="text-indigo-400 font-semibold">{topic.category}</span>
-                        {isDone && (
-                          <span className="text-emerald-400 font-mono flex items-center space-x-0.5">
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>已成稿</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-bold text-slate-200 line-clamp-2 leading-relaxed">
-                        {topic.title}
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-1 line-clamp-1">
-                        思路: {topic.selectedOutline?.hook || topic.angleHook}
-                      </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-surface-subtle border border-subtle flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-secondary">已选 <strong className="text-warning">{batchIds.length}</strong> 个</span>
+              <span className="text-muted">|</span>
+              <span className="text-muted">今日进度: {kpiStats?.completedCount || 0} / {kpiStats?.target || 20} 篇</span>
+              <label className="flex items-center gap-1.5 cursor-pointer bg-surface-subtle border border-subtle px-2.5 py-1 rounded-lg text-[11px] text-accent">
+                <input type="checkbox" checked={autoClean} onChange={e => setAutoClean(e.target.checked)} className="rounded border-strong text-primary bg-surface" />
+                <Leaf className="w-3.5 h-3.5 text-secondary" />自动去AI味
+              </label>
+            </div>
+            <button onClick={handleBatch} disabled={busy.batch || !batchIds.length} className="px-5 py-2 disabled:opacity-40 btn-primary">
+              <Zap className={`w-4 h-4 ${busy.batch ? 'animate-bounce' : ''}`} />{busy.batch ? '正在批量生产...' : `启动批量生产 (${batchIds.length}篇)`}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-[500px] overflow-y-auto pr-1">
+            {accepted.map(t => {
+              const sel = batchIds.includes(t.id);
+              return (
+                <div key={t.id} onClick={() => setBatchIds(p => (p.includes(t.id) ? p.filter(x => x !== t.id) : [...p, t.id]))} className={`p-3 rounded-xl border text-xs cursor-pointer flex items-start gap-2.5 ${sel ? 'bg-surface-subtle border-accent' : 'bg-surface-subtle border-subtle hover:border-strong'}`}>
+                  <input type="checkbox" checked={sel} onChange={() => {}} className="mt-0.5 rounded border-strong text-primary bg-surface" />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex justify-between text-[11px] mb-0.5">
+                      <span className="text-secondary font-semibold">{t.category}</span>
+                      {t.status === 'generated' && <span className="text-success tabular-nums">✓ 已成稿</span>}
                     </div>
+                    <div className="font-bold text-primary line-clamp-2">{t.title}</div>
+                    <div className="text-[11px] text-muted mt-0.5 line-clamp-1">{t.selectedOutline?.hook || t.angleHook}</div>
                   </div>
-                );
-              })}
-            </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

@@ -1,0 +1,15 @@
+{
+  "name": "passenger-mobile-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "../dist",
+    "binding": "ASSETS"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "ANALYTICS_KV",
+      "id": "3ffee7cf0d584e9789d4cbacd1bccd1e"
+    }
+  ]
+}

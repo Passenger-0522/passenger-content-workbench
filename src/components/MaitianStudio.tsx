@@ -1,0 +1,1030 @@
+import { PageHeader } from './ui/PageHeader';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { Sparkles, Send, Copy, Check, CheckCircle2, AlertTriangle, AlertCircle, Info, Clock, Layers, RefreshCw, ExternalLink, ChevronDown, ChevronUp, FileText, Hash, Calendar, ArrowUpRight, TrendingUp, Eye, Video, Image as ImageIcon, Zap, Target, Search, Trash2 } from 'lucide-react';
+import type {
+  ContentProject, PlatformType, MaitianPlatformId, MaitianRuntimeStatus, MaitianLoginStatesResponse,
+  MaitianBundleSummary, MaitianOpenPublishResult, MaitianAnalyticsPayload, MaitianPostMetricEntry,
+} from '../types';
+import { api } from '../api';
+import { useToast } from './ToastProvider';
+
+export interface MaitianStudioProps {
+  projects: ContentProject[]; initialProjectId?: string | null;
+  onRefreshProjects?: () => void; onJumpToProject?: (projectId: string) => void;
+}
+interface SinglePostRes {
+  success: boolean; cdpRunning: boolean; platform: string | null; loginRequired?: boolean; loginUrl?: string;
+  metric: MaitianPostMetricEntry | null; postMetrics?: MaitianPostMetricEntry[]; updatedAt?: string | null; error?: string;
+}
+interface AutoFillPlatformState {
+  id: string; name: string; status: string;
+  logs: Array<{ kind: 'ok' | 'info' | 'err'; msg: string; ts: number }>;
+  tabId: string | null;
+}
+interface AutoFillJobSnapshot {
+  jobId: string; bundleDir: string; name: string; cdpPort: number;
+  running: boolean; startedAt: string; finishedAt?: string; error?: string;
+  states: AutoFillPlatformState[];
+}
+type MaitianProxyMode = 'bypass_domestic' | 'custom_domestic_proxy' | 'system_default';
+interface MaitianProxyConfig { mode: MaitianProxyMode; domesticProxy: string; updatedAt?: string; }
+interface MaitianExitIpProbe { ok: boolean; ip: string; location: string; isChina: boolean; source?: string; error?: string; }
+interface MaitianExitIpCheckResult {
+  cdpRunning: boolean; checkedAt?: string; proxyConfig: MaitianProxyConfig;
+  domestic: MaitianExitIpProbe | null; global: MaitianExitIpProbe | null;
+  verdict: 'ok_split' | 'tun_captured' | 'global_blocked' | 'not_running' | 'unknown';
+  summary: string;
+}
+interface PlatformMeta { id: MaitianPlatformId | 'gzh'; label: string; shortLabel: string; region: 'domestic' | 'global'; accent: string }
+
+const PLATFORMS: Array<PlatformMeta & { id: MaitianPlatformId }> = [
+  { id: 'bilibili', label: 'B站 (Bilibili)', shortLabel: 'B站', region: 'domestic', accent: 'platform-label' },
+  { id: 'xhs', label: '小红书', shortLabel: '小红书', region: 'domestic', accent: 'platform-label' },
+  { id: 'douyin', label: '抖音', shortLabel: '抖音', region: 'domestic', accent: 'platform-label' },
+  { id: 'channels', label: '微信视频号', shortLabel: '视频号', region: 'domestic', accent: 'platform-label' },
+  { id: 'youtube', label: 'YouTube', shortLabel: 'YouTube', region: 'global', accent: 'platform-label' },
+  { id: 'x', label: 'X (Twitter)', shortLabel: 'X', region: 'global', accent: 'platform-label' },
+];
+const GZH_META: PlatformMeta = { id: 'gzh', label: '微信公众号', shortLabel: '公众号', region: 'domestic', accent: 'platform-label' };
+const WB_NAMES: Record<PlatformType, string> = { x: 'X / Twitter', xiaohongshu: '小红书', gzh: '公众号', douyin: '抖音', channels: '视频号' };
+const DEF_EXT = '/Users/liangxiaoling/Downloads/个人内容工作台/extensions/maitian-publisher';
+const DEF_OBS = '/Applications/个人数据库';
+const DEF_POSTS = '/Users/liangxiaoling/Downloads/个人内容工作台/posts';
+
+let cachedToken = '';
+async function maitianReq<T>(path: string, method: 'POST' | 'DELETE', body: unknown): Promise<T> {
+  const getTok = async () => {
+    if (cachedToken) return cachedToken;
+    const r = await window.fetch('/api/auth/token').catch(() => null);
+    return (cachedToken = (r?.ok ? (await r.json().catch(() => ({}))).token : '') || '');
+  };
+  const send = (tok: string) => window.fetch(path, { method, headers: { 'Content-Type': 'application/json', ...(tok ? { 'x-workbench-token': tok } : {}) }, body: JSON.stringify(body) });
+  let res = await send(await getTok());
+  if (res.status === 401 && cachedToken) { cachedToken = ''; res = await send(await getTok()); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || data?.message || `请求失败 (HTTP ${res.status})`);
+  return data as T;
+}
+
+const normPlat = (k: string) => { const r = (k || '').toLowerCase(); return r === 'wechat' || r === 'mp' || r === 'gzh' ? 'gzh' : r === 'xiaohongshu' ? 'xhs' : r === 'twitter' ? 'x' : r; };
+const getPlatMeta = (k: string): PlatformMeta | undefined => { const n = normPlat(k); return n === 'gzh' ? GZH_META : PLATFORMS.find(p => p.id === n); };
+const fmtIso = (v: string) => {
+  const s = v.trim();
+  if (!s) return undefined;
+  if (/[+-]\d{2}:\d{2}$|Z$/i.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return `${s}:00+08:00`;
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(s) ? `${s}+08:00` : s;
+};
+const fmtTime = (iso?: string | null) => {
+  if (!iso) return '尚未更新';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+};
+const fmtNum = (v: number | null | undefined) => (v == null || Number.isNaN(v) ? '--' : v >= 10000 ? `${(v / 10000).toFixed(1)}w` : v.toLocaleString('zh-CN'));
+const detectUrlPlat = (u: string) => {
+  const s = u.trim();
+  if (!s) return null;
+  const rules: Array<[RegExp, string]> = [[/mp\.weixin\.qq\.com/i, '公众号'], [/xiaohongshu\.com|rednote\.com|xhslink\.com/i, '小红书'], [/bilibili\.com|b23\.tv/i, 'B站'], [/douyin\.com|iesdouyin\.com/i, '抖音'], [/channels\.weixin\.qq\.com/i, '视频号'], [/youtu\.be|youtube\.com/i, 'YouTube'], [/(?:x|twitter)\.com\/[^/]+\/status\/\d+/i, 'X']];
+  return rules.find(([re]) => re.test(s))?.[1] || null;
+};
+
+function normBundle(raw: any): MaitianBundleSummary {
+  const pj = raw?.publishJson;
+  const coversCopied = Array.isArray(raw?.coversCopied) ? raw.coversCopied : Array.isArray(raw?.covers) ? raw.covers : pj?.covers ? Object.values(pj.covers).filter((v): v is string => typeof v === 'string' && Boolean(v)) : [];
+  const platforms = Array.isArray(raw?.platforms) ? raw.platforms : pj?.platforms ? Object.keys(pj.platforms).filter(k => !pj.platforms[k]?.skip) : [];
+  const rv = raw?.validation || {};
+  const errors = Array.isArray(rv.errors) ? rv.errors : Array.isArray(raw?.errors) ? raw.errors : [];
+  const warnings = Array.isArray(rv.warnings) ? rv.warnings : Array.isArray(raw?.warnings) ? raw.warnings : [];
+  return {
+    projectId: String(raw?.projectId || raw?.id || pj?.id || ''),
+    projectTitle: String(raw?.projectTitle || raw?.name || raw?.title || pj?.name || raw?.projectId || '未命名工程包'),
+    bundleDir: String(raw?.bundleDir || raw?.dir || raw?.path || ''), publishJson: pj,
+    hasVideo: Boolean(raw?.hasVideo ?? raw?.videoExists ?? raw?.videoReady), coversCopied, platforms,
+    schedule: raw?.schedule ?? pj?.schedule, episode: typeof raw?.episode === 'number' ? raw.episode : pj?.episode,
+    validation: { valid: typeof rv.valid === 'boolean' ? rv.valid : typeof raw?.valid === 'boolean' ? raw.valid : errors.length === 0, errors, warnings },
+    updatedAt: raw?.updatedAt || raw?.mtime,
+  };
+}
+
+export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialProjectId, onRefreshProjects, onJumpToProject }) => {
+  const { showToast } = useToast();
+  const [fallbackProjects, setFallbackProjects] = useState<ContentProject[]>([]);
+  const safeProjects = useMemo(() => (projects?.length ? projects : fallbackProjects), [projects, fallbackProjects]);
+  const [activeTab, setActiveTab] = useState<'all' | 'compile' | 'bundles' | 'analytics'>('all');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [status, setStatus] = useState<MaitianRuntimeStatus | null>(null);
+  const [loading, setLoading] = useState({ status: true, bundles: true, analytics: true });
+  const [launching, setLaunching] = useState<'none' | 'chrome' | 'login'>('none');
+  const [checkingLogins, setCheckingLogins] = useState(false);
+  const [loginCheck, setLoginCheck] = useState<MaitianLoginStatesResponse | null>(null);
+  const [proxyCfg, setProxyCfg] = useState<MaitianProxyConfig>({ mode: 'bypass_domestic', domesticProxy: '' });
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [checkingIp, setCheckingIp] = useState(false);
+  const [ipCheck, setIpCheck] = useState<MaitianExitIpCheckResult | null>(null);
+
+  const [selectedProjectId, setSelectedProjectId] = useState(initialProjectId || projects?.[0]?.id || '');
+  const [cfg, setCfg] = useState({ schedule: '', episode: '', tags: '' });
+  const [selectedPlatforms, setSelectedPlatforms] = useState<MaitianPlatformId[]>(PLATFORMS.map(p => p.id));
+  const [exporting, setExporting] = useState(false);
+  const [latestExport, setLatestExport] = useState<MaitianBundleSummary | null>(null);
+  const [showJson, setShowJson] = useState(false);
+  const [openingTabs, setOpeningTabs] = useState(false);
+  const [lastOpenRes, setLastOpenRes] = useState<MaitianOpenPublishResult | null>(null);
+  const [autoFillJob, setAutoFillJob] = useState<AutoFillJobSnapshot | null>(null);
+  const [startingAutoFill, setStartingAutoFill] = useState(false);
+  const [xGuideOpen, setXGuideOpen] = useState(true);
+
+  const [bundles, setBundles] = useState<MaitianBundleSummary[]>([]);
+  const [openingDir, setOpeningDir] = useState<string | null>(null);
+  const [expandedDir, setExpandedDir] = useState<string | null>(null);
+  const [kpi, setKpi] = useState({ dir: null as string | null, variantId: '', url: '', busy: false });
+
+  const [analytics, setAnalytics] = useState<MaitianAnalyticsPayload>({ updatedAt: null, followers: {}, postMetrics: [] });
+  const [xHandle, setXHandle] = useState('');
+  const [collecting, setCollecting] = useState(false);
+  const [metricsFilter, setMetricsFilter] = useState('all');
+  const [single, setSingle] = useState({ url: '', title: '', querying: false, refreshingUrl: null as string | null, result: null as SinglePostRes | null });
+
+  const copyText = useCallback(async (text: string, key: string, msg = '已复制到剪贴板') => {
+    if (!text) return;
+    try { await navigator.clipboard.writeText(text); } catch {
+      const ta = Object.assign(document.createElement('textarea'), { value: text });
+      ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+    }
+    setCopiedKey(key); showToast(msg, 'success');
+    window.setTimeout(() => setCopiedKey(p => (p === key ? null : p)), 1800);
+  }, [showToast]);
+
+  const loadStatus = useCallback(async (silent = false) => {
+    try {
+      if (!silent) setLoading(l => ({ ...l, status: true }));
+      const raw: any = await api.getMaitianStatus();
+      setStatus(typeof raw?.cdpRunning === 'boolean' ? raw : raw?.status || raw);
+    } catch {} finally { if (!silent) setLoading(l => ({ ...l, status: false })); }
+  }, []);
+
+  const loadBundles = useCallback(async (silent = false) => {
+    try {
+      if (!silent) setLoading(l => ({ ...l, bundles: true }));
+      setBundles((await api.getMaitianBundles()).map(normBundle));
+    } catch {} finally { if (!silent) setLoading(l => ({ ...l, bundles: false })); }
+  }, []);
+
+  const loadAnalytics = useCallback(async (silent = false) => {
+    try {
+      if (!silent) setLoading(l => ({ ...l, analytics: true }));
+      const raw: any = await api.getMaitianAnalytics();
+      const p = raw?.analytics || raw || {};
+      setAnalytics({ updatedAt: p.updatedAt || null, followers: p.followers || {}, postMetrics: Array.isArray(p.postMetrics) ? p.postMetrics : [] });
+    } catch {} finally { if (!silent) setLoading(l => ({ ...l, analytics: false })); }
+  }, []);
+
+  const loadAutoFillJob = useCallback(async () => {
+    try {
+      const r = await window.fetch('/api/maitian/publish/job');
+      if (!r.ok) return;
+      const data = await r.json();
+      setAutoFillJob(data?.job || null);
+    } catch {}
+  }, []);
+
+  const loadProxyConfig = useCallback(async () => {
+    try {
+      const r = await window.fetch('/api/maitian/proxy-config');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (d?.config) setProxyCfg(d.config);
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    loadStatus(); loadBundles(); loadAnalytics(); loadAutoFillJob(); loadProxyConfig();
+    if (!projects?.length) api.getProjects().then(l => Array.isArray(l) && setFallbackProjects(l)).catch(() => {});
+  }, [loadStatus, loadBundles, loadAnalytics, loadAutoFillJob, loadProxyConfig]);
+
+  useEffect(() => {
+    if (!autoFillJob?.running) return;
+    const timer = window.setInterval(() => { loadAutoFillJob(); }, 1200);
+    return () => window.clearInterval(timer);
+  }, [autoFillJob?.running, loadAutoFillJob]);
+
+  useEffect(() => { if (initialProjectId) setSelectedProjectId(initialProjectId); }, [initialProjectId]);
+  useEffect(() => {
+    if (safeProjects.length && (!selectedProjectId || !safeProjects.some(p => p.id === selectedProjectId))) {
+      setSelectedProjectId(initialProjectId && safeProjects.some(p => p.id === initialProjectId) ? initialProjectId : safeProjects[0].id);
+    }
+  }, [safeProjects, selectedProjectId, initialProjectId]);
+
+  const selectedProject = useMemo(() => safeProjects.find(p => p.id === selectedProjectId) || null, [safeProjects, selectedProjectId]);
+  const selectedVariants = selectedProject?.variants || [];
+  const activeBundle = useMemo(() => (!selectedProjectId ? null : (latestExport?.projectId === selectedProjectId ? latestExport : null) || bundles.find(b => b.projectId === selectedProjectId) || null), [selectedProjectId, latestExport, bundles]);
+  const masterLen = useMemo(() => {
+    const revs = selectedProject?.masterDraft?.revisions || [];
+    return ((revs.find(r => r.rev === selectedProject?.masterDraft?.currentRev) || revs[revs.length - 1])?.content || '').length;
+  }, [selectedProject]);
+  const coverCount = selectedVariants.reduce((s, v) => s + (v.covers?.length || 0), 0);
+  const hasVideo = Boolean(selectedProject?.baseVideo?.path || selectedProject?.baseVideo?.url || selectedVariants.some(v => v.videoPath || v.videoUrl));
+
+  const launchChrome = async (opts: { openLoginTabs?: boolean; urls?: string[] }, toastMsg: string) => {
+    try {
+      setLaunching(opts.openLoginTabs ? 'login' : 'chrome');
+      const raw: any = await api.launchMaitianChrome(opts);
+      if (typeof raw?.cdpRunning === 'boolean') setStatus(raw); else if (raw?.status) setStatus(raw.status); else await loadStatus(true);
+      showToast(toastMsg, 'success');
+    } catch (err: any) { showToast(err?.message || '启动专用 Chrome 失败', 'error'); }
+    finally { setLaunching('none'); }
+  };
+
+  const handleSaveProxyAndRestart = async (nextMode?: MaitianProxyMode) => {
+    const mode = nextMode ?? proxyCfg.mode;
+    if (mode === 'custom_domestic_proxy' && !proxyCfg.domesticProxy.trim()) {
+      return showToast('请先填写中国大陆出口代理地址（如 192.168.1.88:8888 或 socks5://ip:port）', 'warning');
+    }
+    try {
+      setSavingProxy(true);
+      const res = await maitianReq<{ success: boolean; config: MaitianProxyConfig; runtime?: MaitianRuntimeStatus }>('/api/maitian/proxy-config', 'POST', {
+        mode, domesticProxy: proxyCfg.domesticProxy.trim(), restart: true,
+      });
+      if (res.config) setProxyCfg(res.config);
+      if (res.runtime) setStatus(res.runtime); else await loadStatus(true);
+      setIpCheck(null);
+      showToast('分流配置已应用并重启麦田专用 Chrome，点「实测出口 IP」即可核验属地', 'success');
+    } catch (err: any) {
+      showToast(err?.message || '应用分流配置失败', 'error');
+    } finally {
+      setSavingProxy(false);
+    }
+  };
+
+  const handleCheckExitIps = async () => {
+    try {
+      setCheckingIp(true);
+      const r = await window.fetch('/api/maitian/chrome/ip-check');
+      const data = (await r.json()) as MaitianExitIpCheckResult;
+      setIpCheck(data);
+      showToast(data.verdict === 'ok_split' ? '国内四平台出口已确认为中国 IP！' : data.summary || '出口 IP 检测完成', data.verdict === 'ok_split' ? 'success' : 'warning');
+    } catch (err: any) {
+      showToast(err?.message || '出口 IP 实测失败', 'error');
+    } finally {
+      setCheckingIp(false);
+    }
+  };
+
+  const handleCheckLogins = async () => {
+    try {
+      setCheckingLogins(true);
+      const res = await api.getMaitianChromeLogins();
+      setLoginCheck(res);
+      if (!res.cdpRunning) return showToast('专用 Chrome (CDP 9333) 未启动，请先点击左侧按钮启动浏览器', 'warning');
+      const cnt = PLATFORMS.filter(p => res.states?.[p.id]?.loggedIn || (p.id === 'xhs' && res.states?.xiaohongshu?.loggedIn)).length;
+      showToast(`登录态检测完成：${cnt}/${PLATFORMS.length} 个平台已登录`, 'info');
+    } catch (err: any) { showToast(err?.message || '检测平台登录态失败', 'error'); }
+    finally { setCheckingLogins(false); }
+  };
+
+  const handleExportBundle = async () => {
+    if (!selectedProjectId) return showToast('请先选择一个内容项目', 'warning');
+    if (!selectedPlatforms.length) return showToast('请至少勾选一个目标发布平台', 'warning');
+    const ep = cfg.episode.trim() ? Number(cfg.episode.trim()) : undefined;
+    if (ep !== undefined && (!Number.isFinite(ep) || ep < 0)) return showToast('期数序号请输入有效的非负数字', 'warning');
+    const requiredTags = cfg.tags.split(/[,，]/).map(t => t.trim().replace(/^#/, '')).filter(Boolean);
+    try {
+      setExporting(true);
+      const raw: any = await api.exportMaitianBundle({ projectId: selectedProjectId, schedule: fmtIso(cfg.schedule), episode: ep, requiredTags: requiredTags.length ? requiredTags : undefined, platforms: selectedPlatforms });
+      const exported = normBundle(raw?.bundle || raw);
+      setLatestExport(exported); setLastOpenRes(null); await loadBundles(true);
+      showToast(exported.validation.errors.length ? `工程包已生成，但发现 ${exported.validation.errors.length} 项合规阻断项，请核查下方标红提示` : '麦田工程包 (publish.json + 发布素材.md) 编译成功', exported.validation.errors.length ? 'warning' : 'success');
+    } catch (err: any) { showToast(err?.message || '编译麦田工程包失败', 'error'); }
+    finally { setExporting(false); }
+  };
+
+  const handleStartAutoFill = async (targetDir?: string, plats?: string[], mergeRetry = false) => {
+    const bundleDir = targetDir || activeBundle?.bundleDir;
+    if (!bundleDir) return showToast('请先点击「编译生成麦田工程包」生成 publish.json 后再一键分发', 'warning');
+    const platformsToRun = plats?.length ? plats : selectedPlatforms;
+    if (!platformsToRun.length) return showToast('请至少勾选一个目标平台', 'warning');
+    try {
+      setStartingAutoFill(true);
+      const res = await maitianReq<{ success: boolean; job: AutoFillJobSnapshot }>('/api/maitian/publish/autofill', 'POST', {
+        bundleDir, platforms: platformsToRun, mergeRetry,
+      });
+      setAutoFillJob(res.job);
+      await loadStatus(true);
+      showToast(mergeRetry ? `已开始重试 ${platformsToRun.join(' / ')}` : `已并发启动 ${platformsToRun.length} 个平台自动上传与填表`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || '启动一键自动填表失败', 'error');
+    } finally {
+      setStartingAutoFill(false);
+    }
+  };
+
+  const handleStopAutoFill = async () => {
+    try {
+      const res = await maitianReq<{ stopped: boolean; job: AutoFillJobSnapshot | null }>('/api/maitian/publish/stop', 'POST', {});
+      setAutoFillJob(res.job);
+      showToast('已停止自动填表任务', 'info');
+    } catch (err: any) { showToast(err?.message || '停止失败', 'error'); }
+  };
+
+  const handleFocusTab = async (tabId: string) => {
+    try {
+      await maitianReq('/api/maitian/publish/focus', 'POST', { tabId });
+    } catch (err: any) { showToast(err?.message || '切换标签页失败', 'error'); }
+  };
+
+  const handleOpenPublish = async (targetDir?: string, plats?: string[]) => {
+    const bundleDir = targetDir || activeBundle?.bundleDir;
+    if (!bundleDir) return showToast('请先点击「编译生成麦田工程包」生成 publish.json 后再打开上传页', 'warning');
+    const platformsToOpen = plats?.length ? plats : selectedPlatforms;
+    if (!platformsToOpen.length) return showToast('请至少勾选一个需要打开的平台', 'warning');
+    try {
+      if (targetDir) setOpeningDir(targetDir); else setOpeningTabs(true);
+      const res = await api.openMaitianPublishTabs({ bundleDir, platforms: platformsToOpen });
+      setLastOpenRes(res); await loadStatus(true);
+      showToast(res?.message || `已在专用 Chrome 拉起 ${res?.openedPlatforms?.length || platformsToOpen.length} 个平台上传页，请使用麦田助手填表并手动点发布`, 'success');
+    } catch (err: any) { showToast(err?.message || '拉起平台上传页失败', 'error'); }
+    finally { setOpeningTabs(false); setOpeningDir(null); }
+  };
+
+  const openKpiRow = (b: MaitianBundleSummary) => {
+    if (kpi.dir === b.bundleDir) return setKpi(k => ({ ...k, dir: null }));
+    const vars = safeProjects.find(p => p.id === b.projectId)?.variants || [];
+    setKpi({ dir: b.bundleDir, variantId: (vars.find(v => v.status !== 'published') || vars[0])?.id || '', url: '', busy: false });
+  };
+
+  const handleConfirmKpi = async (b: MaitianBundleSummary) => {
+    if (!b.projectId) return showToast('该工程包缺少关联的项目 ID', 'error');
+    if (!kpi.variantId) return showToast('请先选择对应的平台版本', 'warning');
+    if (!kpi.url.trim()) return showToast('请粘贴已发布的平台公开链接', 'warning');
+    try {
+      setKpi(k => ({ ...k, busy: true }));
+      await api.confirmPublish(b.projectId, kpi.variantId, kpi.url.trim());
+      showToast('已确认发布并计入今日 KPI，后续可一键采集该链接播放互动数据', 'success');
+      setKpi({ dir: null, variantId: '', url: '', busy: false });
+      onRefreshProjects?.();
+      if (!projects?.length) api.getProjects().then(l => Array.isArray(l) && setFallbackProjects(l)).catch(() => {});
+    } catch (err: any) { showToast(err?.message || '回填发布链接失败', 'error'); setKpi(k => ({ ...k, busy: false })); }
+  };
+
+  const handleCollectAnalytics = async () => {
+    try {
+      setCollecting(true);
+      const raw: any = await api.collectMaitianAnalytics({ xHandle: xHandle.trim().replace(/^@/, '') || undefined });
+      if (raw?.success === false) return showToast(raw?.error || '请先启动麦田专用 Chrome 并登录创作者后台', 'warning');
+      const p = raw?.analytics || raw || {};
+      if (p.followers || p.postMetrics) setAnalytics({ updatedAt: p.updatedAt || new Date().toISOString(), followers: p.followers || {}, postMetrics: Array.isArray(p.postMetrics) ? p.postMetrics : [] });
+      else await loadAnalytics(true);
+      onRefreshProjects?.();
+      showToast('创作者后台粉丝与作品互动数据采集完成', 'success');
+    } catch (err: any) { showToast(err?.message || '采集数据失败，请确认专用 Chrome 已启动且已登录后台', 'warning'); }
+    finally { setCollecting(false); }
+  };
+
+  const handleQuerySinglePost = async (overrideUrl?: string, overrideTitle?: string) => {
+    const url = (overrideUrl ?? single.url).trim();
+    if (!url) return showToast('请先粘贴要查数据的帖子链接', 'warning');
+    try {
+      setSingle(s => (overrideUrl ? { ...s, refreshingUrl: overrideUrl } : { ...s, querying: true }));
+      const res = await maitianReq<SinglePostRes>('/api/maitian/post-metrics/query', 'POST', { url, title: (overrideTitle ?? single.title).trim() || undefined, save: true });
+      setSingle(s => ({ ...s, result: res }));
+      if (Array.isArray(res.postMetrics)) setAnalytics(p => ({ ...p, updatedAt: res.updatedAt || new Date().toISOString(), postMetrics: res.postMetrics! }));
+      if (res.success && res.metric) showToast(`已查到《${res.metric.title || '该帖子'}》的真实数据`, 'success');
+      else showToast(res.error || (res.loginRequired ? '对应平台创作者后台未登录，请点击下方按钮登录' : '未能抓取到该帖子的完整数据'), 'warning');
+    } catch (err: any) { showToast(err?.message || '查询单篇帖子数据失败', 'error'); }
+    finally { setSingle(s => ({ ...s, querying: false, refreshingUrl: null })); }
+  };
+
+  const handleDeleteMetric = async (url: string) => {
+    if (!url) return;
+    try {
+      const res = await maitianReq<{ postMetrics?: MaitianPostMetricEntry[] }>('/api/maitian/post-metrics', 'DELETE', { url });
+      if (Array.isArray(res?.postMetrics)) setAnalytics(p => ({ ...p, postMetrics: res.postMetrics! }));
+      else await loadAnalytics(true);
+      if (single.result?.metric?.url === url) setSingle(s => ({ ...s, result: null }));
+      showToast('已从明细列表移除该条记录', 'info');
+    } catch (err: any) { showToast(err?.message || '移除记录失败', 'error'); }
+  };
+
+  const filteredMetrics = useMemo(() => metricsFilter === 'all' ? analytics.postMetrics : analytics.postMetrics.filter(m => normPlat(m.platform) === metricsFilter), [analytics.postMetrics, metricsFilter]);
+  const extPath = status?.extensionPath || DEF_EXT;
+  const obsPath = status?.obsidianVaultPath || DEF_OBS;
+  const schedulePreview = fmtIso(cfg.schedule);
+  const detectedPlat = useMemo(() => detectUrlPlat(single.url), [single.url]);
+  const CopyIco = ({ id }: { id: string }) => copiedKey === id ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3 text-muted" />;
+
+  return (
+    <div className="studio-page">
+      <PageHeader eyebrow="麦田 · Scheme B 全栈直连" title="多平台分发与长势监控"
+        description="编译 publish.json 工程包，通过隔离的专用 Chrome 与麦田助手填表，不会自动点击发布。可回收全平台粉丝、播放和互动数据。">
+        <div className="segments">
+          {([['all', '全部总览'], ['compile', '编译与填表'], ['bundles', `工程包 (${bundles.length})`], ['analytics', '长势监控']] as const).map(([id, label]) => (
+            <button key={id} onClick={() => setActiveTab(id)} aria-pressed={activeTab === id} className="segment">{label}</button>
+          ))}
+        </div>
+      </PageHeader>
+
+      {/* SECTION 1: Runtime Status, Chrome Launch & 6-Platform Login Check */}
+      <section className="panel p-4 space-y-3.5">
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="inline-flex flex-wrap items-center gap-2 text-secondary">
+              <span className={`w-2 h-2 rounded-full ${status?.cdpRunning ? 'bg-success animate-pulse' : 'bg-muted'}`} />
+              <span className="font-semibold">专用 Chrome (CDP {status?.cdpPort || 9333})</span>
+              <span className={`px-1.5 py-0.5 rounded text-[11px] ${status?.cdpRunning ? 'bg-success/10 text-success' : 'bg-surface-hover text-muted'}`}>
+                {loading.status ? '检测中...' : status?.cdpRunning ? `在线 · ${status.openTabsCount ?? 0} 标签页` : status?.chromeInstalled === false ? '未安装 Chrome' : '未启动'}
+              </span>
+            </div>
+            <div className="inline-flex flex-wrap items-center gap-2 text-secondary">
+              <Sparkles className="w-3.5 h-3.5 text-accent shrink-0" /><span className="font-semibold">麦田发布助手插件</span>
+              <span className="px-1.5 py-0.5 rounded text-[11px] bg-surface-subtle text-secondary">{status?.extensionInstalledInWorkspace === false ? '待就绪' : '已就绪'}</span>
+              <button type="button" onClick={() => copyText(extPath, 'ext', '已复制麦田发布助手插件路径')} title={extPath} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-surface hover:bg-surface-hover text-secondary border border-strong"><CopyIco id="ext" /><span className="text-[11px]">复制插件路径</span></button>
+            </div>
+            <div className="inline-flex flex-wrap items-center gap-2 text-secondary">
+              <FileText className="w-3.5 h-3.5 text-secondary shrink-0" /><span className="font-semibold">Obsidian 笔记库</span>
+              <span className="text-[11px]">{status?.obsidianVaultDetected ? '已连接' : '未连接'}</span>
+              <button type="button" onClick={() => copyText(obsPath, 'obs', '已复制 Obsidian 笔记库路径')} title={obsPath} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface hover:bg-surface-hover text-[11px] text-secondary border border-strong"><span className="tabular-nums max-w-[140px] truncate">{obsPath}</span><CopyIco id="obs" /></button>
+            </div>
+            <button type="button" onClick={() => loadStatus()} title="刷新运行状态" className="p-1.5 rounded-lg bg-surface hover:bg-surface-hover text-muted hover:text-primary border border-subtle"><RefreshCw className={`w-3.5 h-3.5 ${loading.status ? 'animate-spin' : ''}`} /></button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" disabled={launching !== 'none'} onClick={() => launchChrome({ openLoginTabs: false }, '专用 Chrome 已启动并自动加载麦田发布助手插件')} className="px-3 py-1.5 btn-secondary"><Zap className="w-3.5 h-3.5" />{launching === 'chrome' ? '启动中...' : '启动专用 Chrome (自动加载麦田插件)'}</button>
+            <button type="button" disabled={launching !== 'none'} onClick={() => launchChrome({ openLoginTabs: true }, '已在专用 Chrome 拉起六大创作者后台，请扫码登录')} className="px-3 py-1.5 btn-secondary"><ExternalLink className="w-3.5 h-3.5" />{launching === 'login' ? '正在拉起...' : '一键打开六大后台扫码登录'}</button>
+            <button type="button" disabled={checkingLogins} onClick={handleCheckLogins} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong"><RefreshCw className={`w-3.5 h-3.5 ${checkingLogins ? 'animate-spin' : ''}`} />{checkingLogins ? '检测登录态中...' : '检测各平台登录态'}</button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-subtle text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted font-medium">六大创作者后台登录态：</span>
+            {PLATFORMS.map(p => {
+              const st = loginCheck?.states?.[p.id] || (p.id === 'xhs' ? loginCheck?.states?.xiaohongshu : undefined);
+              const checked = Boolean(loginCheck?.cdpRunning && st), ok = Boolean(st?.loggedIn);
+              return (
+                <span key={p.id} title={st?.note || st?.url || '点击右侧「检测各平台登录态」实时核验'} className="inline-flex items-center gap-1.5 py-1 text-[11px] font-medium text-secondary">
+                  <span className={`w-1.5 h-1.5 rounded-full ${!checked ? 'bg-muted' : ok ? 'bg-success' : 'bg-warning'}`} />
+                  <span>{p.shortLabel}</span><span className="text-muted">{!checked ? '待检测' : ok ? '已登录' : '需扫码'}</span>
+                </span>
+              );
+            })}
+          </div>
+          <span className="text-[11px] text-muted">独立配置目录隔离运行（零触碰系统默认 Chrome 密码与 Cookie）{loginCheck?.checkedAt ? ` · 检测于 ${fmtTime(loginCheck.checkedAt)}` : ''}</span>
+        </div>
+
+        {/* Domestic China IP Routing Strip (Never touches host VPN) */}
+        <div className="pt-2.5 border-t border-subtle space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-secondary font-semibold">🌐 国内四平台出口分流（不动系统全局 VPN）：</span>
+              <select
+                value={proxyCfg.mode}
+                onChange={e => setProxyCfg(c => ({ ...c, mode: e.target.value as MaitianProxyMode }))}
+                className="px-2.5 py-1 rounded-lg bg-surface border border-strong text-xs text-primary focus:outline-none"
+              >
+                <option value="bypass_domestic">方案 2：国内四平台直连绕过系统代理（零成本）</option>
+                <option value="custom_domestic_proxy">方案 1：国内四平台走指定中国出口代理 (PAC / 兼容 TUN)</option>
+                <option value="system_default">跟随系统默认网络</option>
+              </select>
+              {proxyCfg.mode === 'custom_domestic_proxy' && (
+                <input
+                  type="text"
+                  value={proxyCfg.domesticProxy}
+                  onChange={e => setProxyCfg(c => ({ ...c, domesticProxy: e.target.value }))}
+                  placeholder="中国代理，如 192.168.1.88:8888 或 socks5://ip:port"
+                  className="w-72 px-2.5 py-1 rounded-lg bg-surface border border-strong text-xs text-primary placeholder-slate-500 font-mono focus:outline-none"
+                />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" disabled={savingProxy} onClick={() => handleSaveProxyAndRestart()} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-medium">
+                <RefreshCw className={`w-3 h-3 ${savingProxy ? 'animate-spin' : ''}`} />{savingProxy ? '重启生效中...' : '应用并重启专用 Chrome'}
+              </button>
+              <button type="button" disabled={checkingIp} onClick={handleCheckExitIps} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong text-[11px] font-medium">
+                <Search className="w-3 h-3" />{checkingIp ? '正在实测...' : '实测国内/海外出口 IP'}
+              </button>
+            </div>
+          </div>
+          {ipCheck && (
+            <div className={`px-3 py-2 rounded-xl border text-[11px] space-y-1 ${ipCheck.verdict === 'ok_split' ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200' : 'bg-amber-950/40 border-amber-700/60 text-amber-200'}`}>
+              <div className="flex flex-wrap items-center gap-3 font-medium">
+                <span>国内四平台实测出口：{ipCheck.domestic?.ok ? `${ipCheck.domestic.location} (${ipCheck.domestic.ip})` : ipCheck.domestic?.error || '未测到'}</span>
+                <span className="opacity-50">|</span>
+                <span>海外 (YT/X) 实测出口：{ipCheck.global?.ok ? `${ipCheck.global.location} (${ipCheck.global.ip})` : ipCheck.global?.error || '未测到'}</span>
+              </div>
+              <div className="opacity-90">{ipCheck.summary}</div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* SECTION 2: Compile & Open Upload Tabs */}
+      {(activeTab === 'all' || activeTab === 'compile') && (
+        <section className="panel p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle pb-3.5">
+            <div>
+              <h2 className="text-sm font-bold text-primary flex items-center gap-2"><Layers className="w-4 h-4 text-secondary" /><span>编译麦田发布工程包 (<code className="font-mono">publish.json</code>) 与一键填表</span></h2>
+              <p className="text-xs text-muted mt-0.5">自动映射项目母稿、各平台子版本、视频成片与 3:4 / 4:3 / 16:9 封面，执行国内平台防限流词与 X 280 字重预检</p>
+            </div>
+            {selectedProject && onJumpToProject && (
+              <button type="button" onClick={() => onJumpToProject(selectedProject.id)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover text-primary border border-strong self-start">返回项目工坊精修图文/封面 <ArrowUpRight className="w-3.5 h-3.5 text-muted" /></button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-5 space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-secondary mb-1.5">1. 选择待分发的内容项目 ({safeProjects.length})</label>
+                {!safeProjects.length ? (
+                  <div className="p-4 panel text-xs text-muted">当前暂无内容项目，请先在「项目与多平台工坊」创建项目</div>
+                ) : (
+                  <select value={selectedProjectId} onChange={e => { setSelectedProjectId(e.target.value); setLastOpenRes(null); }} className="w-full px-3 py-2.5 rounded-lg bg-surface-subtle border border-strong text-xs text-primary">
+                    {safeProjects.map(p => <option key={p.id} value={p.id}>{p.title || '未命名项目'} · ({p.variants?.length || 0} 个平台版本 · {p.status})</option>)}
+                  </select>
+                )}
+              </div>
+
+              {selectedProject && (
+                <div className="p-3.5 panel space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="font-semibold text-primary line-clamp-1">{selectedProject.title}</div>
+                    <span className="px-2 py-0.5 rounded-md bg-surface-hover text-secondary text-[11px] tabular-nums shrink-0">Rev #{selectedProject.masterDraft?.currentRev ?? 1}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${hasVideo ? 'bg-success/10 border-subtle text-success' : 'bg-surface-hover border-strong text-muted'}`}><Video className="w-3 h-3" />{hasVideo ? '已关联本地视频' : '暂无视频(纯图文/待传成片)'}</span>
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${coverCount > 0 ? 'bg-surface-subtle border-subtle text-secondary' : 'bg-surface-hover border-strong text-muted'}`}><ImageIcon className="w-3 h-3" />已配封面 {coverCount} 张</span>
+                    <span className="px-2 py-0.5 rounded-md bg-surface-hover border border-strong text-secondary">母稿 {masterLen} 字</span>
+                  </div>
+                  <div className="pt-1.5 border-t border-subtle">
+                    <div className="text-[11px] text-muted mb-1.5">项目内已有平台子版本：</div>
+                    {!selectedVariants.length ? <span className="text-[11px] text-warning">尚未拆分子平台版本（编译时将基于项目母稿自动派生默认文案）</span> : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedVariants.map(v => (
+                          <span key={v.id} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] border ${v.status === 'published' ? 'bg-success/10 border-subtle text-success' : 'bg-surface-hover border-strong text-primary'}`}>
+                            {WB_NAMES[v.platform] || v.platform}{v.status === 'published' && <CheckCircle2 className="w-3 h-3 text-success" />}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {safeProjects.length > 1 && (
+                <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+                  {safeProjects.slice(0, 12).map(proj => (
+                    <button key={proj.id} type="button" onClick={() => setSelectedProjectId(proj.id)} className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs border transition-colors ${proj.id === selectedProjectId ? 'bg-accent-soft border-accent text-primary' : 'bg-surface border-subtle text-secondary hover:bg-surface-hover'}`}>
+                      <span className="truncate font-medium">{proj.title}</span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {bundles.some(b => b.projectId === proj.id) && <span className="px-1.5 py-0.5 rounded bg-warning/10 text-warning text-[11px]">已编译</span>}
+                        <span className="text-[11px] text-muted">{proj.variants?.length || 0}版</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-7 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Calendar className="w-3.5 h-3.5 text-secondary" />定时发布时间 (可选)</label>
+                  <input type="datetime-local" value={cfg.schedule} onChange={e => setCfg(c => ({ ...c, schedule: e.target.value }))} className="w-full px-2.5 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+                  {schedulePreview && <div className="mt-1 text-[11px] text-secondary tabular-nums truncate">ISO: {schedulePreview}</div>}
+                </div>
+                <div>
+                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Hash className="w-3.5 h-3.5 text-secondary" />期数序号 episode (可选)</label>
+                  <input type="number" min={1} placeholder="如 18" value={cfg.episode} onChange={e => setCfg(c => ({ ...c, episode: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+                </div>
+                <div>
+                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Target className="w-3.5 h-3.5 text-secondary" />必带账号标签 (逗号分隔)</label>
+                  <input type="text" placeholder="AI工具, 独立开发" value={cfg.tags} onChange={e => setCfg(c => ({ ...c, tags: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+                </div>
+              </div>
+
+              <div className="p-3.5 panel space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-secondary">2. 勾选目标分发平台 ({selectedPlatforms.length}/6)</span>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.map(p => p.id))} className="text-accent hover:underline">全选六大平台</button><span className="text-secondary">|</span>
+                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.filter(p => p.region === 'domestic').map(p => p.id))} className="text-muted hover:text-primary">仅国内四平台</button><span className="text-secondary">|</span>
+                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.filter(p => p.region === 'global').map(p => p.id))} className="text-muted hover:text-primary">仅海外 (YT + X)</button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2">
+                  {PLATFORMS.map(p => {
+                    const checked = selectedPlatforms.includes(p.id);
+                    return (
+                      <label key={p.id} onClick={() => setSelectedPlatforms(prev => prev.includes(p.id) ? prev.filter(x => x !== p.id) : [...prev, p.id])} className={`cursor-pointer flex items-center justify-between px-3 py-2 rounded-xl border text-xs font-medium select-none ${checked ? 'bg-accent-soft border-accent text-accent' : 'bg-surface border-subtle text-muted hover:border-strong'}`}>
+                        <span className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={() => {}} className="rounded border-strong bg-surface-hover text-primary" /><span>{p.label}</span></span>
+                        <span className="text-[11px]">{p.region === 'domestic' ? '防限流严检' : '海外'}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <button type="button" disabled={exporting || !selectedProjectId} onClick={handleExportBundle} className="sm:flex-1 gap-2 px-3.5 py-2.5 btn-secondary">
+                  {exporting ? '编译中...' : '1. 编译工程包'}
+                </button>
+                <button type="button" disabled={startingAutoFill || Boolean(autoFillJob?.running) || !activeBundle?.bundleDir} onClick={() => handleStartAutoFill()} className="sm:flex-[1.6] gap-2 px-4 py-2.5 btn-primary">
+                  <Zap className="w-3.5 h-3.5" />{startingAutoFill ? '正在并发启动...' : autoFillJob?.running ? '并发上传填表中...' : '2. 一键并发上传并填表（免插件选目录）'}
+                </button>
+                <button type="button" disabled={openingTabs || !activeBundle?.bundleDir} onClick={() => handleOpenPublish()} title="仅打开空白上传页，手动通过浏览器侧边栏填表" className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover disabled:opacity-40 text-primary border border-strong">
+                  <Send className="w-3.5 h-3.5" />{openingTabs ? '打开中...' : '仅开上传页'}
+                </button>
+              </div>
+
+              {autoFillJob && (
+                <div className="p-3.5 rounded-xl bg-surface-subtle border border-subtle space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full ${autoFillJob.running ? 'bg-success animate-pulse' : autoFillJob.error ? 'bg-danger' : 'bg-accent'}`} />
+                      <span className="font-semibold text-primary">{autoFillJob.running ? `正在并发自动上传填表：${autoFillJob.name}` : `自动填表状态：${autoFillJob.name}`}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {autoFillJob.running ? (
+                        <button type="button" onClick={handleStopAutoFill} className="px-2.5 py-1 rounded-lg bg-danger/10 hover:bg-surface-hover text-danger border border-subtle text-[11px] font-medium">停止任务</button>
+                      ) : (
+                        autoFillJob.states.some(s => ['未登录', '异常', '上传超时', '已停止'].includes(s.status)) && (
+                          <button type="button" onClick={() => handleStartAutoFill(autoFillJob.bundleDir, autoFillJob.states.filter(s => ['未登录', '异常', '上传超时', '已停止'].includes(s.status)).map(s => s.id), true)} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-warning/10 hover:bg-surface-hover text-warning border border-subtle text-[11px] font-medium"><RefreshCw className="w-3 h-3" />一键重试全部失败项</button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                  {autoFillJob.error && <div className="px-2.5 py-1.5 rounded-lg bg-danger/10 border border-subtle text-danger text-[11px]">{autoFillJob.error}</div>}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {autoFillJob.states.map(st => {
+                      const isOk = ['待你发布', '已填写'].includes(st.status);
+                      const isErr = ['未登录', '异常', '上传超时', '已停止'].includes(st.status);
+                      const pillCls = isOk ? 'bg-success/10 border-subtle text-success' : isErr ? 'bg-danger/10 border-subtle text-danger' : 'bg-surface-subtle border-subtle text-secondary';
+                      const lastLogs = st.logs.slice(-3);
+                      return (
+                        <div key={st.id} className="p-2.5 rounded-lg bg-surface border border-subtle space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-primary">{st.name}</span>
+                              <span className={`px-1.5 py-0.5 rounded border text-[11px] font-medium ${pillCls}`}>{st.status}</span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {st.tabId && (
+                                <button type="button" onClick={() => handleFocusTab(st.tabId!)} className="px-2 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-primary border border-strong text-[11px]">切到页面</button>
+                              )}
+                              {!autoFillJob.running && isErr && (
+                                <button type="button" onClick={() => handleStartAutoFill(autoFillJob.bundleDir, [st.id], true)} className="px-2 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-accent border border-subtle text-[11px]">单独重试</button>
+                              )}
+                            </div>
+                          </div>
+                          {lastLogs.length > 0 && (
+                            <ul className="space-y-0.5 text-[11px] leading-snug">
+                              {lastLogs.map((l, i) => (
+                                <li key={i} className={l.kind === 'err' ? 'text-danger' : l.kind === 'ok' ? 'text-success' : 'text-muted'}>· {l.msg}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-surface-subtle border border-subtle text-xs text-secondary">
+                <Info className="w-4 h-4 text-secondary shrink-0 mt-0.5" />
+                <span><strong className="font-semibold">安全填表边界：</strong>国内平台（B站/小红书/抖音/视频号）严格只填表不自动点发布，请检查原创声明后手动点击发布</span>
+              </div>
+
+              {lastOpenRes?.openedPlatforms && (
+                <div className="p-3 rounded-xl bg-surface-subtle border border-subtle text-xs space-y-1.5">
+                  <div className="font-semibold text-success flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4 text-success" />已在专用 Chrome 打开 {lastOpenRes.openedPlatforms.length} 个上传页（点击右上角麦田发布助手选择工程目录一键填表）：</div>
+                  <div className="flex flex-wrap gap-1.5">{lastOpenRes.openedPlatforms.map((op, i) => <span key={i} className="px-2 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary text-[11px]">{op.name || op.platform}</span>)}</div>
+                </div>
+              )}
+
+              {activeBundle && (
+                <div className="p-4 rounded-xl bg-surface border border-strong space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-primary">当前项目工程包就绪</span>
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${activeBundle.validation.valid ? 'bg-success/10 border-subtle text-success' : 'bg-danger/10 border-subtle text-danger'}`}>
+                        {activeBundle.validation.valid ? <><CheckCircle2 className="w-3 h-3" /> 校验通过</> : <><AlertCircle className="w-3 h-3" /> 含 {activeBundle.validation.errors.length} 项阻断错误</>}
+                      </span>
+                      {activeBundle.validation.warnings.length > 0 && <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-warning/10 border border-subtle text-warning"><AlertTriangle className="w-3 h-3" /> {activeBundle.validation.warnings.length} 项提示</span>}
+                    </div>
+                    <button type="button" onClick={() => setShowJson(v => !v)} className="inline-flex items-center gap-1 text-accent hover:underline text-[11px] font-medium"><Eye className="w-3.5 h-3.5" />{showJson ? '收起 publish.json' : '预览 publish.json'}</button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-subtle border border-subtle">
+                    <div className="min-w-0">
+                      <div className="text-[11px] text-muted">工程包本地路径（可在 Chrome 麦田发布助手侧边栏「视频分发」直接选择此目录）：</div>
+                      <div className="tabular-nums text-[11px] text-accent truncate mt-0.5">{activeBundle.bundleDir}</div>
+                    </div>
+                    <button type="button" onClick={() => copyText(activeBundle.bundleDir, 'active-dir', '已复制工程包目录路径')} className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-primary border border-strong text-[11px]"><CopyIco id="active-dir" />复制路径</button>
+                  </div>
+                  {activeBundle.validation.errors.length > 0 && (
+                    <div className="p-3 rounded-xl bg-danger/10 border border-subtle space-y-1">
+                      <div className="font-semibold text-danger flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5 text-danger" />合规与字段阻断项（发前必改，防限流/退回）：</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-[11px] text-danger">{activeBundle.validation.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
+                    </div>
+                  )}
+                  {activeBundle.validation.warnings.length > 0 && (
+                    <div className="p-3 rounded-xl bg-surface-subtle border border-subtle space-y-1">
+                      <div className="font-semibold text-warning flex items-center gap-1.5"><AlertTriangle className="w-3.5 h-3.5 text-warning" />检查提示项：</div>
+                      <ul className="list-disc list-inside space-y-0.5 text-[11px] text-warning">{activeBundle.validation.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>
+                    </div>
+                  )}
+                  {showJson && activeBundle.publishJson && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between"><span className="text-[11px] text-muted font-mono">publish.json</span><button type="button" onClick={() => copyText(JSON.stringify(activeBundle.publishJson, null, 2), 'copy-json', '已复制 publish.json 内容')} className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary"><CopyIco id="copy-json" />复制 JSON</button></div>
+                      <pre className="max-h-64 overflow-auto p-3 rounded-lg bg-surface-subtle border border-subtle text-[11px] text-secondary font-mono leading-relaxed">{JSON.stringify(activeBundle.publishJson, null, 2)}</pre>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* X Articles Guide */}
+          <div className="panel overflow-hidden">
+            <button type="button" onClick={() => setXGuideOpen(v => !v)} className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-surface-hover">
+              <div className="flex items-center gap-2 text-xs font-semibold text-secondary">
+                <span className="px-2 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary font-bold">𝕏 Articles</span>
+                <span>「𝕏 长文（Obsidian / 母稿带图一键灌入）操作卡」</span>
+              </div>
+              {xGuideOpen ? <ChevronUp className="w-4 h-4 text-muted" /> : <ChevronDown className="w-4 h-4 text-muted" />}
+            </button>
+            {xGuideOpen && (
+              <div className="px-4 pb-4 pt-2 border-t border-subtle grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="p-3 panel space-y-2">
+                  <div className="font-semibold text-secondary">第 1 步 · 打开 X 长文编辑页与侧边栏</div>
+                  <p className="text-muted text-[11px] leading-relaxed">在专用 Chrome 打开 <code className="text-primary">x.com/compose/articles</code>，打开右侧「麦田发布助手」切到「X 长文」。</p>
+                  <button type="button" onClick={() => launchChrome({ openLoginTabs: false, urls: ['https://x.com/compose/articles'] }, '已在专用 Chrome 打开 X 长文编辑页')} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover text-accent border border-subtle text-[11px]"><ExternalLink className="w-3 h-3" />在专用 Chrome 打开 X 长文页</button>
+                </div>
+                <div className="p-3 panel space-y-2">
+                  <div className="font-semibold text-secondary">第 2 步 · 绑定本地 Obsidian 或母稿目录</div>
+                  {[[DEF_OBS, 'obs-dir', '已复制 Obsidian 目录路径'], [DEF_POSTS, 'posts-dir', '已复制工作台 posts 目录路径']].map(([dir, k, msg]) => (
+                    <button key={k} type="button" onClick={() => copyText(dir, k, msg)} className="w-full flex items-center justify-between px-2 py-1 rounded bg-surface hover:bg-surface-hover border border-subtle text-[11px] text-secondary tabular-nums"><span className="truncate">{dir}</span><CopyIco id={k} /></button>
+                  ))}
+                </div>
+                <div className="p-3 panel space-y-2">
+                  <div className="font-semibold text-secondary">第 3 步 · 预览结构并一键灌入草稿</div>
+                  <p className="text-muted text-[11px] leading-relaxed">选中目标笔记（兼容 <code className="text-primary">![[图片]]</code> 与标准 Markdown），点击「插入到当前长文草稿」，只写草稿不点发布。</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 3: Exported Bundles */}
+      {(activeTab === 'all' || activeTab === 'bundles') && (
+        <section className="panel p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 border-b border-subtle pb-3">
+            <div>
+              <h2 className="text-sm font-bold text-primary flex items-center gap-2"><FileText className="w-4 h-4 text-success" />已生成的发布工程包列表 ({bundles.length})</h2>
+              <p className="text-xs text-muted mt-0.5">管理本地 <code className="text-secondary">data/maitian-bundles/</code> 下的标准工程包，支持一键拉起上传页与发后回填公开链接计入今日 KPI</p>
+            </div>
+            <button type="button" onClick={() => loadBundles()} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs bg-surface-subtle hover:bg-surface-hover text-primary border border-strong"><RefreshCw className={`w-3.5 h-3.5 ${loading.bundles ? 'animate-spin' : ''}`} />刷新列表</button>
+          </div>
+          {loading.bundles ? <div className="empty-state">正在扫描本地麦田工程包...</div>
+            : !bundles.length ? <div className="py-8 text-center panel text-xs text-muted">尚未生成任何麦田工程包，请在上方核心工作区选择项目并点击「编译生成麦田工程包」</div>
+            : (
+            <div className="space-y-3">
+              {bundles.map(b => {
+                const vars = safeProjects.find(p => p.id === b.projectId)?.variants || [];
+                const isKpiOpen = kpi.dir === b.bundleDir, isJsonOpen = expandedDir === b.bundleDir;
+                return (
+                  <div key={b.bundleDir || b.projectId} className="p-4 panel space-y-3 text-xs">
+                    <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-primary truncate">{b.projectTitle}</span>
+                          {b.episode !== undefined && <span className="px-2 py-0.5 rounded bg-surface-subtle text-secondary border border-subtle text-[11px] tabular-nums">EP.{b.episode}</span>}
+                          {b.schedule && <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-subtle text-secondary border border-subtle text-[11px]"><Clock className="w-3 h-3" />定时 {b.schedule}</span>}
+                          {b.updatedAt && <span className="text-[11px] text-muted">更新于 {fmtTime(b.updatedAt)}</span>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] ${b.hasVideo ? 'bg-success/10 border-subtle text-success' : 'bg-surface-hover border-strong text-muted'}`}><Video className="w-3 h-3" />{b.hasVideo ? '成片就绪' : '无成片.mp4'}</span>
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] ${b.coversCopied.length ? 'bg-surface-subtle border-subtle text-secondary' : 'bg-surface-hover border-strong text-muted'}`}><ImageIcon className="w-3 h-3" />封面 {b.coversCopied.length} 张</span>
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] ${b.validation.valid ? 'bg-success/10 border-subtle text-success' : 'bg-danger/10 border-subtle text-danger'}`}>{b.validation.valid ? <><CheckCircle2 className="w-3 h-3" /> 校验通过</> : <><AlertCircle className="w-3 h-3" /> {b.validation.errors.length} 项错误</>}</span>
+                          {b.platforms.map(pk => <span key={pk} className="px-2 py-0.5 rounded bg-surface-hover text-secondary text-[11px]">{getPlatMeta(pk)?.shortLabel || pk}</span>)}
+                        </div>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <code className="px-2 py-0.5 rounded bg-surface-subtle border border-subtle text-[11px] text-muted font-mono truncate max-w-xl">{b.bundleDir}</code>
+                          <button type="button" onClick={() => copyText(b.bundleDir, `dir-${b.bundleDir}`, '已复制工程包目录路径')} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-secondary text-[11px] shrink-0"><CopyIco id={`dir-${b.bundleDir}`} />复制目录</button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {b.publishJson && <button type="button" onClick={() => setExpandedDir(isJsonOpen ? null : b.bundleDir)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary border border-strong text-xs"><Eye className="w-3.5 h-3.5" />{isJsonOpen ? '收起详情' : '查看配置'}</button>}
+                        <button type="button" disabled={startingAutoFill || Boolean(autoFillJob?.running)} onClick={() => handleStartAutoFill(b.bundleDir, b.platforms.length ? b.platforms : selectedPlatforms)} className="px-3 py-1.5 btn-primary"><Zap className="w-3.5 h-3.5" />一键并发上传填表</button>
+                        <button type="button" disabled={openingDir === b.bundleDir} onClick={() => handleOpenPublish(b.bundleDir, b.platforms.length ? b.platforms : selectedPlatforms)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong font-medium text-xs"><Send className="w-3.5 h-3.5" />{openingDir === b.bundleDir ? '拉起中...' : '仅开上传页'}</button>
+                        <button type="button" onClick={() => openKpiRow(b)} className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-medium text-xs border ${isKpiOpen ? 'btn-primary border-accent' : 'bg-success/10 hover:bg-surface-hover text-success border-subtle'}`}><CheckCircle2 className="w-3.5 h-3.5" />回填已发布链接计入 KPI</button>
+                      </div>
+                    </div>
+                    {isJsonOpen && (
+                      <div className="pt-2 border-t border-subtle space-y-2">
+                        {b.validation.errors.length > 0 && <div className="p-2.5 rounded-lg bg-danger/10 border border-subtle text-[11px] text-danger">{b.validation.errors.join('；')}</div>}
+                        {b.publishJson && <pre className="max-h-48 overflow-auto p-3 rounded-lg bg-surface-subtle border border-subtle text-[11px] text-secondary font-mono">{JSON.stringify(b.publishJson, null, 2)}</pre>}
+                      </div>
+                    )}
+                    {isKpiOpen && (
+                      <div className="pt-3 border-t border-subtle bg-surface-subtle -mx-4 -mb-4 px-4 py-3 rounded-b-xl space-y-2.5">
+                        <div className="text-[11px] font-semibold text-success">回填已发布作品公开链接（写入发布台账、计入今日 KPI，并纳入下方长势自动采集队列）：</div>
+                        {!vars.length ? (
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-secondary">
+                            <span>该项目尚未建立平台子版本，请先前往项目工坊生成对应平台版本后再回填确认。</span>
+                            {onJumpToProject && b.projectId && <button type="button" onClick={() => onJumpToProject(b.projectId)} className="px-2.5 py-1 rounded-lg bg-surface-subtle border border-subtle text-accent shrink-0">前往项目工坊</button>}
+                          </div>
+                        ) : (
+                          <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2">
+                            <select value={kpi.variantId} onChange={e => setKpi(k => ({ ...k, variantId: e.target.value }))} className="md:w-64 px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary">
+                              {vars.map(v => <option key={v.id} value={v.id}>{WB_NAMES[v.platform] || v.platform} · {v.title || v.format} ({v.status === 'published' ? '已发布' : '待回填'})</option>)}
+                            </select>
+                            <input type="url" placeholder="粘贴已发布作品公开链接，如 https://www.bilibili.com/video/BV..." value={kpi.url} onChange={e => setKpi(k => ({ ...k, url: e.target.value }))} className="flex-1 px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+                            <div className="flex items-center gap-2">
+                              <button type="button" disabled={kpi.busy} onClick={() => handleConfirmKpi(b)} className="px-3.5 py-2 btn-primary shrink-0">{kpi.busy ? '确认中...' : '确认回填计入 KPI'}</button>
+                              <button type="button" onClick={() => setKpi(k => ({ ...k, dir: null }))} className="px-2.5 py-2 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary text-xs">取消</button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 4: Analytics & Post Metrics */}
+      {(activeTab === 'all' || activeTab === 'analytics') && (
+        <section className="panel p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-subtle pb-3.5">
+            <div>
+              <h2 className="text-sm font-bold text-primary flex items-center gap-2"><TrendingUp className="w-4 h-4 text-secondary" />全平台长势监控（真实粉丝与单篇播放互动采集）</h2>
+              <p className="text-xs text-muted mt-0.5">通过本地只读 CDP 巡检六大创作者后台总粉丝与净增，并自动回访已回填公开链接采集真实播放与互动{analytics.updatedAt ? ` · 最近采集：${fmtTime(analytics.updatedAt)}` : ''}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input type="text" placeholder="可选：X 账号 Handle (如 czzzzzzJ_)" value={xHandle} onChange={e => setXHandle(e.target.value)} className="w-52 px-3 py-1.5 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+              <button type="button" disabled={collecting} onClick={handleCollectAnalytics} className="px-3.5 py-1.5 btn-primary">
+                <RefreshCw className={`w-3.5 h-3.5 ${collecting ? 'animate-spin' : ''}`} />{collecting ? '正在从后台只读采集中...' : '立即从创作者后台采集粉丝与播放量'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
+            {PLATFORMS.map(p => {
+              const st = analytics.followers?.[p.id] || (p.id === 'xhs' ? analytics.followers?.xiaohongshu : undefined) || (p.id === 'x' ? analytics.followers?.twitter : undefined);
+              const net = st?.todayNet ?? null;
+              return (
+                <div key={p.id} className="p-3.5 panel flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between"><span className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold ${p.accent}`}>{p.shortLabel}</span><span className="text-[11px] text-muted">{st?.collectedAt ? fmtTime(st.collectedAt) : '待采集'}</span></div>
+                  <div className="my-1"><div className="text-xl font-bold tracking-tight text-primary">{st?.total != null ? st.total.toLocaleString('zh-CN') : '--'}</div><div className="text-[11px] text-muted">总粉丝数</div></div>
+                  <div className="pt-2 border-t border-subtle flex items-center justify-between text-[11px]">
+                    <span className="text-muted">今日净增</span>
+                    {net == null ? <span className="text-muted">--</span> : net > 0 ? <span className="font-semibold text-success">+{net}</span> : net < 0 ? <span className="font-semibold text-danger">{net}</span> : <span className="text-secondary">0 持平</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Single-Post Lookup */}
+          <div className="p-4 panel space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-primary flex items-center gap-1.5"><Search className="w-3.5 h-3.5 text-secondary" />单篇帖子即时查数（支持公众号 / 小红书 / B站 / 抖音 / 视频号 / YouTube / X）</div>
+                <p className="text-[11px] text-muted mt-0.5">直接粘贴任意单条公开链接即可通过专用 Chrome 拉取后台深度数据，结果自动存入下方明细表</p>
+              </div>
+              {detectedPlat && <span className="self-start sm:self-auto px-2.5 py-1 rounded-lg bg-success/10 border border-subtle text-success text-[11px] font-medium shrink-0">已识别平台：{detectedPlat}</span>}
+            </div>
+            <div className="flex flex-col lg:flex-row gap-2">
+              <input type="url" placeholder="粘贴单篇帖子链接，如 https://mp.weixin.qq.com/s/... 或 https://www.xiaohongshu.com/explore/..." value={single.url} onChange={e => setSingle(s => ({ ...s, url: e.target.value }))} onKeyDown={e => e.key === 'Enter' && !single.querying && handleQuerySinglePost()} className="flex-1 px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+              <input type="text" placeholder="可选：标题关键词（视频号/老帖兜底匹配）" value={single.title} onChange={e => setSingle(s => ({ ...s, title: e.target.value }))} onKeyDown={e => e.key === 'Enter' && !single.querying && handleQuerySinglePost()} className="lg:w-64 px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
+              <button type="button" disabled={single.querying} onClick={() => handleQuerySinglePost()} className="px-4 py-2 btn-primary shrink-0"><Search className={`w-3.5 h-3.5 ${single.querying ? 'animate-pulse' : ''}`} />{single.querying ? '正在读取后台数据...' : '查这条帖子数据'}</button>
+            </div>
+
+            {single.result && (
+              <div className="pt-2 border-t border-subtle space-y-2.5">
+                {single.result.loginRequired && (
+                  <div className="p-3 rounded-xl bg-surface-subtle border border-subtle flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-secondary">
+                    <span className="flex items-start gap-2"><AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" />{single.result.error || '该平台创作者后台未登录，扫码登录后可获取完整后台数据'}</span>
+                    {single.result.loginUrl && <button type="button" disabled={launching !== 'none'} onClick={() => launchChrome({ openLoginTabs: false, urls: [single.result!.loginUrl!] }, '已在麦田专用 Chrome 打开登录页，扫码完成后再点一次查询即可')} className="px-3 py-1.5 rounded-lg bg-warning/10 hover:bg-surface-hover border border-subtle text-warning font-medium text-[11px] shrink-0">在专用 Chrome 打开登录页</button>}
+                  </div>
+                )}
+                {!single.result.loginRequired && !single.result.metric && single.result.error && (
+                  <div className="p-3 rounded-xl bg-danger/10 border border-subtle flex items-center gap-2 text-xs text-danger"><AlertCircle className="w-4 h-4 text-danger shrink-0" />{single.result.error}</div>
+                )}
+                {single.result.metric && (() => {
+                  const m = single.result!.metric!;
+                  const pm = getPlatMeta(m.platform);
+                  const ch = m.extra?.channels && typeof m.extra.channels === 'object' ? (m.extra.channels as Record<string, string>) : null;
+                  const cells: Array<[string, string, string]> = [
+                    ...(m.impressions != null ? [['曝光', fmtNum(m.impressions), 'text-primary'] as [string, string, string]] : []),
+                    [m.platform === 'gzh' ? '阅读人数' : '观看 / 播放', fmtNum(m.views), 'text-primary'],
+                    ...(m.ctr ? [[m.platform === 'gzh' ? '送达阅读率' : '封面点击率', m.ctr, 'text-accent'] as [string, string, string]] : []),
+                    ...(m.completionRate ? [['完读率', m.completionRate, 'text-secondary'] as [string, string, string]] : []),
+                    ...(m.avgReadDuration ? [[m.platform === 'gzh' ? '平均阅读时长' : '人均观看时长', m.avgReadDuration, 'text-primary'] as [string, string, string]] : []),
+                    ['点赞', fmtNum(m.likes), 'text-secondary'],
+                    ...(m.recommends != null ? [['推荐 / 喜欢', fmtNum(m.recommends), 'text-primary'] as [string, string, string]] : []),
+                    [m.platform === 'gzh' ? '留言' : '评论', fmtNum(m.comments), 'text-accent'],
+                    ['收藏', fmtNum(m.favorites), 'text-secondary'], ['分享 / 转发', fmtNum(m.shares), 'text-secondary'],
+                    ...(m.newFollowers != null ? [['新增关注 / 涨粉', `+${m.newFollowers}`, 'text-secondary'] as [string, string, string]] : []),
+                    ...(m.sentTotal != null ? [['群发送达人数', fmtNum(m.sentTotal), 'text-secondary'] as [string, string, string]] : []),
+                  ];
+                  return (
+                    <div className="p-3.5 rounded-xl bg-surface-subtle border border-subtle space-y-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${pm?.accent || 'bg-surface-hover border-strong text-secondary'}`}>{pm?.label || m.platform}</span>
+                          <span className="font-bold text-sm text-primary truncate max-w-xl" title={m.title}>{m.title || '未命名帖子'}</span>
+                          {m.accountName && <span className="text-[11px] text-muted">· {m.accountName}</span>}
+                          {m.publishedAt && <span className="text-[11px] text-muted">发布于 {m.publishedAt}</span>}
+                        </div>
+                        <a href={m.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline">打开原帖 <ExternalLink className="w-3 h-3" /></a>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+                        {cells.map(([l, v, c]) => <div key={l} className="p-2.5 rounded-lg bg-surface border border-subtle"><div className="text-[11px] text-muted">{l}</div><div className={`text-base font-bold tabular-nums mt-0.5 ${c}`}>{v}</div></div>)}
+                      </div>
+                      {ch && Object.keys(ch).length > 0 && <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-muted"><span className="text-muted">阅读来源：</span>{Object.entries(ch).map(([k, v]) => <span key={k} className="px-2 py-0.5 rounded bg-surface border border-subtle text-secondary">{k} {v}</span>)}</div>}
+                      {m.note && <div className="text-[11px] text-muted flex items-center gap-1.5"><Info className="w-3.5 h-3.5 text-muted shrink-0" />{m.note}</div>}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+
+          {/* Post Metrics Table */}
+          <div className="space-y-2.5 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-primary flex items-center gap-2">
+                <span>单篇已发布作品播放与互动明细 ({filteredMetrics.length})</span>
+                {loading.analytics && <span className="text-muted font-normal">加载中...</span>}
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {[['all', '全部'], ['gzh', '公众号'], ...PLATFORMS.map(p => [p.id, p.shortLabel])].map(([id, label]) => (
+                  <button key={id} type="button" onClick={() => setMetricsFilter(id)} className={`px-2.5 py-1 rounded-lg text-[11px] ${metricsFilter === id ? 'bg-surface-hover text-primary font-medium' : 'text-muted hover:text-primary'}`}>{label}</button>
+                ))}
+              </div>
+            </div>
+            {!filteredMetrics.length ? (
+              <div className="py-7 px-4 text-center panel text-xs text-muted">暂无已采集的作品互动明细。可直接在上方「单篇帖子即时查数」粘贴链接秒查，或在工程包列表回填已发布链接后统一采集。</div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-subtle">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-surface text-muted border-b border-subtle text-[11px]">
+                      {[['平台', ''], ['作品标题 & 深度指标', ''], ['阅读 / 播放', 'text-right'], ['点赞', 'text-right'], ['评论 / 留言', 'text-right'], ['收藏', 'text-right'], ['转发', 'text-right'], ['操作', ''], ['采集时间', 'text-right']].map(([h, a]) => <th key={h} className={`py-2.5 px-3 font-medium ${a}`}>{h}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-subtle bg-surface-subtle">
+                    {filteredMetrics.map((item, idx) => {
+                      const pm = getPlatMeta(item.platform);
+                      const isRef = single.refreshingUrl === item.url;
+                      return (
+                        <tr key={item.url || item.variantId || idx} className="hover:bg-surface-hover">
+                          <td className="py-2.5 px-3 whitespace-nowrap align-top"><span className={`px-2 py-0.5 rounded border text-[11px] font-medium ${pm?.accent || 'bg-surface-hover border-strong text-secondary'}`}>{pm?.shortLabel || item.platform}</span></td>
+                          <td className="py-2.5 px-3 max-w-[320px] align-top">
+                            <div className="font-medium text-primary truncate" title={item.title}>{item.title || '未命名作品'}</div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px]">
+                              {item.impressions != null && <span className="px-1.5 py-0.5 rounded bg-surface-hover text-secondary tabular-nums">曝光 {fmtNum(item.impressions)}</span>}
+                              {item.ctr && <span className="px-1.5 py-0.5 rounded bg-accent-soft border border-subtle text-accent tabular-nums">{item.platform === 'gzh' ? '送达读' : '点击率'} {item.ctr}</span>}
+                              {item.completionRate && <span className="px-1.5 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary tabular-nums">完读 {item.completionRate}</span>}
+                              {item.avgReadDuration && <span className="px-1.5 py-0.5 rounded bg-surface-hover text-secondary tabular-nums">均读 {item.avgReadDuration}</span>}
+                              {item.recommends != null && <span className="px-1.5 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary tabular-nums">推荐 {item.recommends}</span>}
+                              {item.newFollowers != null && item.newFollowers > 0 && <span className="px-1.5 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary tabular-nums">涨粉 +{item.newFollowers}</span>}
+                              {item.publishedAt && <span className="text-muted">{item.publishedAt}</span>}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-primary align-top">{fmtNum(item.views)}</td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-secondary align-top">{fmtNum(item.likes)}</td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-secondary align-top">{fmtNum(item.comments)}</td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-secondary align-top">{fmtNum(item.favorites)}</td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-secondary align-top">{fmtNum(item.shares)}</td>
+                          <td className="py-2.5 px-3 whitespace-nowrap align-top">
+                            {item.url ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button type="button" disabled={Boolean(single.refreshingUrl)} onClick={() => handleQuerySinglePost(item.url, item.title)} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary text-[11px]" title="立即重查最新数据"><RefreshCw className={`w-3 h-3 ${isRef ? 'animate-spin' : ''}`} />{isRef ? '查询中' : '重查'}</button>
+                                <a href={item.url} target="_blank" rel="noopener noreferrer" className="p-1 rounded hover:bg-surface-hover text-accent hover:underline" title="打开原帖链接"><ExternalLink className="w-3.5 h-3.5" /></a>
+                                <button type="button" onClick={() => copyText(item.url, `m-${idx}`, '已复制作品公开链接')} className="p-1 rounded hover:bg-surface-hover text-muted hover:text-primary" title="复制公开链接"><CopyIco id={`m-${idx}`} /></button>
+                                <button type="button" onClick={() => handleDeleteMetric(item.url)} className="p-1 rounded hover:bg-surface-hover text-muted hover:text-danger" title="从列表移除"><Trash2 className="w-3 h-3" /></button>
+                              </div>
+                            ) : <span className="text-muted">--</span>}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-[11px] text-muted whitespace-nowrap align-top">{item.collectedAt ? fmtTime(item.collectedAt) : '--'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};
+
+export default MaitianStudio;
