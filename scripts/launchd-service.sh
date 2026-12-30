@@ -87,14 +87,14 @@ EOF
 wait_healthy() {
   local tries=30
   for ((i = 1; i <= tries; i++)); do
-    if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
-      echo "✅ 工作台常驻服务已就绪: http://127.0.0.1:$PORT"
-      curl -fsS "http://127.0.0.1:$PORT/api/health" && echo ""
+    if curl --noproxy '*' --max-time 2 -fsS "http://127.0.0.1:$PORT/api/auth/token" 2>/dev/null |
+      "$NODE_BIN" -e 'try { const auth = JSON.parse(require("fs").readFileSync(0)); if (!auth.token || auth.redactionGateway !== 1 || auth.maitianFlow !== 2) process.exit(1); } catch { process.exit(1); }'; then
+      echo "✅ 工作台、脱敏网关与麦田分发均已就绪 http://127.0.0.1:$PORT"
       return 0
     fi
     sleep 0.5
   done
-  echo "⚠️ 服务在 15 秒内未通过健康检查，请查看错误日志: $ERR_LOG" >&2
+  echo "⚠️ 服务未通过脱敏或麦田版本检查，请查看错误日志: $ERR_LOG" >&2
   tail -n 30 "$ERR_LOG" >&2 || true
   return 1
 }

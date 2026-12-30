@@ -1,7 +1,13 @@
 import fs from 'fs';
+import { bundleConfig, bundleDirectory } from './redaction/bundle.js';
+import { prepareOpen } from './maitianPrepare.js';
+import { wechatState } from '../../extensions/maitian-publisher/lib/platforms/wechat-state.js';
+import { acceptsPage } from './maitianOrigins.mjs';
+import { requestedPlatforms } from './maitianPlan.js';
+import { promisify } from 'node:util';
 import path from 'path';
 import http from 'http';
-import { spawn } from 'child_process';
+import { spawn, execFile } from 'child_process';
 import { db, getDataDir, getShanghaiDateKey, PlatformType } from '../db.js';
 
 export type CreatorPlatformId = 'bilibili' | 'xhs' | 'douyin' | 'channels' | 'youtube' | 'x';
@@ -49,7 +55,7 @@ export interface MaitianRuntimeStatus {
   obsidianVaultDetected: boolean; obsidianVaultPath: string;
   proxyConfig?: MaitianProxyConfig;
 }
-export interface LaunchMaitianChromeOptions { cdpPort?: number; openLoginTabs?: boolean; urls?: string[]; }
+export interface LaunchMaitianChromeOptions { cdpPort?: number; openLoginTabs?: boolean; loginPlatforms?: string[]; urls?: string[]; }
 export interface LaunchMaitianChromeResult extends MaitianRuntimeStatus { launched: boolean; openedUrls: string[]; }
 export interface CreatorLoginStateEntry { loggedIn: boolean; url: string; note: string; }
 export interface CreatorLoginStatesResult { cdpRunning: boolean; checkedAt?: string; states: Record<string, CreatorLoginStateEntry>; }
@@ -90,7 +96,7 @@ const OBSIDIAN_VAULT_PATH = '/Applications/个人数据库';
 const ANALYTICS_FILENAME = 'maitian_analytics.json';
 const PROXY_CONFIG_FILENAME = 'maitian_proxy_config.json';
 
-// 国内四大平台（B站/小红书/抖音/视频号）及相关静态/鉴权/IP自检域名
+// 国内平台（B站/小红书/抖音/视频号/公众号）及相关静态/鉴权/IP自检域名
 const DOMESTIC_PLATFORM_SUFFIXES = [
   'bilibili.com', 'bilivideo.com', 'hdslb.com', 'biliapi.net', 'biliapi.com',
   'xiaohongshu.com', 'xhscdn.com', 'rednote.com',
@@ -169,7 +175,7 @@ export function buildMaitianPacScript(cfg = getMaitianProxyConfig()): string {
 
 function buildChromeProxyArgs(cfg: MaitianProxyConfig): string[] {
   if (cfg.mode === 'bypass_domestic') {
-    const rules = ['<-loopback>', ...DOMESTIC_PLATFORM_SUFFIXES.flatMap((d) => [d, `*.${d}`])];
+    const rules = ['127.0.0.1', 'localhost', ...DOMESTIC_PLATFORM_SUFFIXES.flatMap((d) => [d, `*.${d}`])];
     return [`--proxy-bypass-list=${rules.join(';')}`];
   }
   if (cfg.mode === 'custom_domestic_proxy' && cfg.domesticProxy) {
@@ -279,7 +285,7 @@ export const listCdpTargets = async (port: number, timeoutMs = 1200): Promise<Cd
 };
 export const openCdpNewTab = async (port: number, targetUrl: string, timeoutMs = 4000): Promise<CdpTargetInfo | null> => {
   const p = `/json/new?${encodeURI(targetUrl)}`;
-  return (await cdpJsonRequest<CdpTargetInfo>(port, p, 'PUT', timeoutMs)) || (await cdpJsonRequest<CdpTargetInfo>(port, p, 'GET', timeoutMs));
+  return cdpJsonRequest<CdpTargetInfo>(port, p, 'PUT', timeoutMs);
 };
 export async function activateCdpTab(port: number, targetId: string, timeoutMs = 2000): Promise<boolean> {
   if (!targetId) return false;
@@ -462,10 +468,34 @@ export async function getMaitianRuntimeStatus(cdpPort = 9333): Promise<MaitianRu
   return { ...base, cdpRunning: true, browserVersion: typeof versionInfo.Browser === 'string' ? versionInfo.Browser : undefined, openTabsCount: pageTargets.length };
 }
 
+// A listening port alone does not establish that it belongs to the isolated
+// workbench profile. Do not send browser actions to a different Chrome.
+export async function assertMaitianProfile(port: number) {
+  if (process.platform !== 'darwin') throw new Error('此工作台需要本机的麦田专用 Chrome。');
+  const run = promisify(execFile);
+  try {
+    const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN'], { timeout: 4000 });
+    const pid = stdout.trim();
+    if (!/^\d+$/.test(pid)) throw new Error();
+    // launchd may provide no locale. macOS ps then escapes the Chinese
+    // profile path as M-... bytes, even for the correct Chrome process.
+    // Ask only ps for UTF-8, keeping all binary/port/profile checks intact.
+    const result = await run('/bin/ps', ['-ww', '-p', pid, '-o', 'command='], {
+      timeout: 3000, env: { LC_ALL: 'en_US.UTF-8' },
+    });
+    const command = result.stdout.trim() + ' ';
+    if (!command.startsWith(DEFAULT_CHROME_BIN + ' ') ||
+        !command.includes(` --user-data-dir=${getIsolatedProfileDir()} `) ||
+        !command.includes(` --remote-debugging-port=${port} `)) throw new Error();
+    return pid;
+  } catch { throw new Error('无法确认端口归属麦田专用 Chrome，已保留其他浏览器窗口。请检查专用浏览器。'); }
+}
+
 export async function closeMaitianChrome(cdpPort = 9333): Promise<boolean> {
   const port = normalizeCdpPort(cdpPort);
   const ver = await probeCdpVersion(port, 1200);
   if (!ver?.webSocketDebuggerUrl) return true;
+  await assertMaitianProfile(port);
   let client: CdpSocketClient | null = null;
   try {
     client = await CdpSocketClient.connect(ver.webSocketDebuggerUrl, port, 2000);
@@ -503,13 +533,24 @@ export async function launchMaitianChrome(options?: LaunchMaitianChromeOptions):
     versionInfo = await pollUntil(20, 250, () => probeCdpVersion(port, 800), true);
   }
 
-  const urlsToOpen: string[] = options?.openLoginTabs ? CREATOR_PLATFORM_ORDER.map((id) => CREATOR_PLATFORMS[id].homeUrl) : [];
+  if (versionInfo) await assertMaitianProfile(port);
+  const urlsToOpen: string[] = options?.openLoginTabs ? (options.loginPlatforms
+    ? requestedPlatforms({}, options.loginPlatforms) : CREATOR_PLATFORM_ORDER).map(id => loginMeta(id).homeUrl) : [];
   for (const rawUrl of Array.isArray(options?.urls) ? options.urls : []) {
-    if (typeof rawUrl === 'string' && isAllowedHttpUrl(rawUrl) && !urlsToOpen.includes(rawUrl)) urlsToOpen.push(rawUrl);
+    if (typeof rawUrl === 'string' && isAllowedHttpUrl(rawUrl) && !urlsToOpen.includes(rawUrl)) {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'https:' || !['mp.weixin.qq.com', ...CREATOR_PLATFORM_ORDER.map(id => new URL(CREATOR_PLATFORMS[id].homeUrl).hostname),
+        'www.youtube.com', 'www.xiaohongshu.com'].includes(u.hostname)) throw new Error('只允许打开创作者后台。');
+      urlsToOpen.push(rawUrl);
+    }
   }
   const openedUrls: string[] = [];
   if (versionInfo) {
-    for (const url of urlsToOpen) if (await openCdpNewTab(port, url, 4000)) openedUrls.push(url);
+    const pages = urlsToOpen.length ? await listCdpTargets(port) : [];
+    for (const url of urlsToOpen) {
+      const open = pages.find(p => p.type === 'page' && (p.url === url || (options?.openLoginTabs && p.url?.startsWith(new URL(url).origin + '/'))));
+      if (!open && await openCdpNewTab(port, url, 4000)) openedUrls.push(url);
+    }
   }
   return { ...(await getMaitianRuntimeStatus(port)), launched, openedUrls };
 }
@@ -521,16 +562,18 @@ export async function restartMaitianChrome(cdpPort = 9333): Promise<LaunchMaitia
   return launchMaitianChrome({ cdpPort: port, openLoginTabs: false });
 }
 
-function isChinaLocationText(loc: string): boolean {
-  return /中国|北京|上海|天津|重庆|浙江|江苏|广东|福建|山东|河南|河北|湖北|湖南|四川|陕西|安徽|辽宁|吉林|黑龙江|山西|江西|云南|贵州|广西|海南|甘肃|青海|宁夏|新疆|西藏|内蒙古|杭州|深圳|广州|成都|南京|苏州|武汉|西安|CN\b|China/i.test(loc || '');
+export function isChinaLocationText(loc: string): boolean {
+  if (/澳门|香港|台湾|澳門|臺灣|台灣|Macau|Macao|Hong Kong|Taiwan|美国|日本|新加坡|韩国|德国|英国|法国|加拿大|澳大利亚|United States/i.test(loc)) return false;
+  return /中国|北京|上海|天津|重庆|浙江|江苏|广东|福建|山东|河南|河北|湖北|湖南|四川|陕西|安徽|辽宁|吉林|黑龙江|山西|江西|云南|贵州|广西|海南|甘肃|青海|宁夏|新疆|西藏|内蒙古|杭州|深圳|广州|成都|南京|苏州|武汉|西安|\bCN\b|\bChina\b/i.test(loc || '');
 }
 
-async function probeOneExitIp(port: number, kind: 'domestic' | 'global'): Promise<MaitianExitIpProbe> {
-  const url = kind === 'domestic'
+async function probeOneExitIp(port: number, kind: 'domestic' | 'global', fallback = false): Promise<MaitianExitIpProbe> {
+  const url = fallback ? 'https://myip.ipip.net/' : kind === 'domestic'
     ? 'https://whois.pconline.com.cn/ipJson.jsp?json=true'
     : 'https://ipwho.is/';
   try {
     return await withTempCdpTab(port, url, async (page) => {
+      if (new URL(await page.getCurrentUrl()).origin !== new URL(url).origin) throw new Error('出口检测站重定向');
       const raw = await page.evaluate<string>('document.body?.innerText || ""', 6000).catch(() => '');
       const trimmed = (raw || '').trim();
       if (!trimmed) return { ok: false, ip: '', location: '', isChina: false, source: url, error: '未获取到返回内容' };
@@ -539,8 +582,8 @@ async function probeOneExitIp(port: number, kind: 'domestic' | 'global'): Promis
         if (kind === 'domestic') {
           const ip = String(j.ip || '').trim();
           const loc = [j.pro, j.city, j.addr].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-          const isChina = isChinaLocationText(loc) && !/美国|日本|新加坡|香港|台湾|韩国|德国|英国|法国|加拿大|澳大利亚|US\b|United States/i.test(loc);
-          return { ok: Boolean(ip), ip, location: loc || '未知地区', isChina, source: 'pconline' };
+          const isChina = isChinaLocationText(loc);
+          return { ok: Boolean(ip && loc && !loc.includes('�')), ip, location: loc || '未知地区', isChina, source: 'pconline' };
         }
         const ip = String(j.ip || '').trim();
         const loc = [j.country, j.region, j.city].filter(Boolean).join(' · ').trim();
@@ -549,12 +592,22 @@ async function probeOneExitIp(port: number, kind: 'domestic' | 'global'): Promis
       } catch {
         const ipMatch = trimmed.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
         const ip = ipMatch ? ipMatch[0] : '';
-        return { ok: Boolean(ip), ip, location: trimmed.slice(0, 60), isChina: isChinaLocationText(trimmed), source: url };
+        const location = fallback ? trimmed.split('来自于').at(1)?.trim().slice(0, 64) || '' : '';
+        return { ok: Boolean(ip && location), ip, location, isChina: isChinaLocationText(location), source: url };
       }
-    }, { settleMs: 1200 });
+    }, { settleMs: 150 });
   } catch (err: any) {
     return { ok: false, ip: '', location: '', isChina: false, source: url, error: err?.message || '检测失败' };
   }
+}
+
+export async function probeDomesticPair(port: number) {
+  return Promise.all([probeOneExitIp(port, 'domestic'), probeOneExitIp(port, 'domestic', true)]);
+}
+
+export async function probeDomesticRoute(port: number) {
+  const result = await probeOneExitIp(port, 'domestic');
+  return result.ok ? result : probeOneExitIp(port, 'domestic', true);
 }
 
 export async function probeMaitianChromeExitIps(cdpPort = 9333): Promise<MaitianExitIpCheckResult> {
@@ -566,18 +619,19 @@ export async function probeMaitianChromeExitIps(cdpPort = 9333): Promise<Maitian
       verdict: 'not_running', summary: '麦田专用 Chrome 尚未启动，请先点击「应用并重启专用 Chrome」',
     };
   }
+  await assertMaitianProfile(port);
   const [domestic, global] = await Promise.all([
-    probeOneExitIp(port, 'domestic'),
+    probeDomesticRoute(port),
     probeOneExitIp(port, 'global'),
   ]);
   let verdict: MaitianExitIpCheckResult['verdict'] = 'unknown';
   let summary = '';
   if (domestic.ok && domestic.isChina) {
     verdict = 'ok_split';
-    summary = `分流生效！国内四平台出口已是中国（${domestic.location} · ${domestic.ip}），海外出口为 ${global.ok ? `${global.location} (${global.ip})` : '待检测'}`;
+    summary = '国内检测站返回中国大陆出口。各平台可能采用不同线路和属地判断，检测结果仅供参考。';
   } else if (domestic.ok && !domestic.isChina) {
     verdict = 'tun_captured';
-    summary = `国内出口仍显示为「${domestic.location} (${domestic.ip})」——说明你的全局 VPN 处于 TUN 虚拟网卡接管模式，Chrome 启动参数无法绕过 TUN，请切换到「方案 1：指定中国出口代理 (PAC)」或「方案 3：自动存草稿手机发」`;
+    summary = '国内检测站没有返回中国大陆出口。请检查 VPN 的规则分流及国内域名直连设置，再测一次。';
   } else {
     verdict = 'unknown';
     summary = `国内出口 IP 探测失败：${domestic.error || '请检查网络连通性'}`;
@@ -588,7 +642,13 @@ export async function probeMaitianChromeExitIps(cdpPort = 9333): Promise<Maitian
 // --- 3. Read-Only Creator Login State Check (SSO-Safe + Fast Existing-Tab Reuse) ---
 interface LoginProbeSpec { expr: string; timeoutMs?: number; readyNote: string; wallNote: string; hostRe: RegExp; }
 
-const LOGIN_PROBES: Record<CreatorPlatformId, LoginProbeSpec> = {
+const loginMeta = (id: MaitianMetricPlatformId) => id === 'gzh'
+  ? { name: '公众号', homeUrl: 'https://mp.weixin.qq.com/' } : CREATOR_PLATFORMS[id];
+const LOGIN_PROBES: Record<MaitianMetricPlatformId, LoginProbeSpec> = {
+  gzh: {
+    readyNote: '公众号后台已登录', wallNote: '公众号页面显示扫码登录，请在麦田专用浏览器验证', hostRe: /^https:\/\/mp\.weixin\.qq\.com\//i,
+    expr: wechatState,
+  },
   bilibili: {
     timeoutMs: 5000, readyNote: 'B站创作中心已登录', wallNote: '未登录 B站创作中心，请在专用 Chrome 中扫码登录',
     hostRe: /member\.bilibili\.com/i,
@@ -664,12 +724,12 @@ async function probeExistingOpenTab(port: number, target: CdpTargetInfo, probe: 
   }
 }
 
-async function checkSinglePlatformLogin(port: number, platformId: CreatorPlatformId, existingTargets: CdpTargetInfo[]): Promise<CreatorLoginStateEntry> {
-  const meta = CREATOR_PLATFORMS[platformId];
+async function checkSinglePlatformLogin(port: number, platformId: MaitianMetricPlatformId, existingTargets: CdpTargetInfo[]): Promise<CreatorLoginStateEntry> {
+  const meta = loginMeta(platformId);
   const probe = LOGIN_PROBES[platformId];
 
   // Fast path: reuse already-open logged-in tab (<300ms, zero flicker)
-  const existing = existingTargets.find((t) => (!t.type || t.type === 'page') && probe.hostRe.test(t.url || ''));
+  const existing = existingTargets.find((t) => (!t.type || t.type === 'page') && acceptsPage(platformId, t.url));
   if (existing) {
     const fast = await probeExistingOpenTab(port, existing, probe);
     if (fast) return fast;
@@ -719,16 +779,15 @@ async function checkSinglePlatformLogin(port: number, platformId: CreatorPlatfor
   }
 }
 
-export async function checkCreatorLoginStates(cdpPort = 9333): Promise<CreatorLoginStatesResult> {
+export async function checkCreatorLoginStates(cdpPort = 9333, platforms?: string[]): Promise<CreatorLoginStatesResult> {
   const port = normalizeCdpPort(cdpPort);
   if (!(await probeCdpVersion(port, 1200))) return { cdpRunning: false, states: {} };
+  await assertMaitianProfile(port);
   const existingTargets = await listCdpTargets(port, 1500).catch(() => []);
   const states: Record<string, CreatorLoginStateEntry> = {};
-  // All 6 platforms checked in parallel
-  const entries = await Promise.all(
-    CREATOR_PLATFORM_ORDER.map(async (id) => [id, await checkSinglePlatformLogin(port, id, existingTargets)] as const)
-  );
-  for (const [id, entry] of entries) states[id] = entry;
+  const ids: MaitianMetricPlatformId[] = platforms ? requestedPlatforms({}, platforms) : CREATOR_PLATFORM_ORDER;
+  const entries = await Promise.all(ids.map(async id => [id, await checkSinglePlatformLogin(port, id, existingTargets)] as const));
+  for (const [id, entry] of entries) states[id] = { ...entry, url: loginMeta(id).homeUrl };
   return { cdpRunning: true, checkedAt: new Date().toISOString(), states };
 }
 
@@ -736,29 +795,14 @@ export async function checkCreatorLoginStates(cdpPort = 9333): Promise<CreatorLo
 export async function openPublishTabsForBundle(bundleDir: string, platforms?: string[], cdpPort = 9333): Promise<OpenPublishTabsResult> {
   const port = normalizeCdpPort(cdpPort);
   if (!bundleDir || typeof bundleDir !== 'string') throw new Error('缺少发布工程目录路径 (bundleDir)');
-  let resolvedDir = path.resolve(bundleDir);
-  let publishJsonPath = path.join(resolvedDir, 'publish.json');
-  if (!fs.existsSync(publishJsonPath) && !bundleDir.includes(path.sep) && !bundleDir.includes('..')) {
-    const candidate = path.join(getDataDir(), 'maitian-bundles', path.basename(bundleDir));
-    if (fs.existsSync(path.join(candidate, 'publish.json'))) { resolvedDir = candidate; publishJsonPath = path.join(candidate, 'publish.json'); }
-  }
-  if (!fs.existsSync(publishJsonPath)) throw new Error(`未找到发布工程配置：${publishJsonPath}`);
-
-  const publishJson = JSON.parse(fs.readFileSync(publishJsonPath, 'utf-8'));
-  const bundlePlatforms = new Map<CreatorPlatformId, any>();
-  for (const [rawKey, cfg] of Object.entries(publishJson?.platforms || {})) {
-    const norm = normalizeCreatorPlatformId(rawKey);
-    if (norm && cfg && typeof cfg === 'object') bundlePlatforms.set(norm, cfg);
-  }
-  const requestedIds = Array.isArray(platforms) && platforms.length > 0
-    ? [...new Set(platforms.map(normalizeCreatorPlatformId).filter((id): id is CreatorPlatformId => Boolean(id && bundlePlatforms.has(id))))]
-    : CREATOR_PLATFORM_ORDER.filter((id) => { const cfg = bundlePlatforms.get(id); return Boolean(cfg && !cfg.skip); });
-
+  const resolvedDir = bundleDirectory(bundleDir);
+  const requestedIds = requestedPlatforms(bundleConfig(resolvedDir), platforms);
+  const publishJson = await prepareOpen(resolvedDir, requestedIds);
   await launchMaitianChrome({ cdpPort: port, openLoginTabs: false });
   const openedPlatforms: OpenedPublishPlatformItem[] = [];
   for (const id of requestedIds) {
-    const meta = CREATOR_PLATFORMS[id];
-    const platCfg = bundlePlatforms.get(id) || {};
+    const meta = id === 'gzh' ? { name: '公众号', uploadUrl: 'https://mp.weixin.qq.com/' } : CREATOR_PLATFORMS[id];
+    const platCfg = publishJson.platforms[id] || {};
     let uploadUrl = meta.uploadUrl;
     if (id === 'x') {
       const videoRel = platCfg.video || publishJson.video;
@@ -768,7 +812,7 @@ export async function openPublishTabsForBundle(bundleDir: string, platforms?: st
       uploadUrl = isLongArticle ? 'https://x.com/compose/articles' : 'https://x.com/compose/post';
     }
     const target = await openCdpNewTab(port, uploadUrl, 4000);
-    openedPlatforms.push({ platform: id, name: meta.name, uploadUrl, ...(target?.id ? { tabId: target.id } : {}) });
+    if (target?.id) openedPlatforms.push({ platform: id, name: meta.name, uploadUrl, tabId: target.id });
   }
   const namesText = openedPlatforms.map((p) => p.name).join('、') || '无匹配平台';
   const message = openedPlatforms.length > 0

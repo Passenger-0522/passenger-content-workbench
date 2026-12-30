@@ -2,7 +2,8 @@ import { PageHeader } from './ui/PageHeader';
 import React, { useState, useEffect, useRef } from 'react';
 import { FolderPlus, Plus, CheckCircle2, AlertTriangle, Copy, Check, Eye, Upload, Video, Image as ImageIcon, CheckSquare, FileDown, ArrowDownToLine } from 'lucide-react';
 import type { ContentProject, PlatformVariant, PlatformType, VariantFormat, VariantCover, ChannelsCoverProfile } from '../types';
-import { api } from '../api';
+import { api, checkedTexts, copyChecked } from '../api';
+import { RedactionGuardPanel } from './RedactionGuardPanel';
 import { useToast } from './ToastProvider';
 import { CopywritingScannerBar } from './CopywritingScannerBar';
 import { PLATFORM_LABELS, PLATFORM_ALLOWED_FORMATS, FORMAT_LABELS, createDefaultChannelsProfiles } from './project-studio/constants';
@@ -33,6 +34,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
   const [revModal, setRevModal] = useState({ open: false, note: '', content: '' });
   const [editingTitle, setEditingTitle] = useState('');
   const [editingContent, setEditingContent] = useState('');
+  const [reviewed, setReviewed] = useState<Partial<PlatformVariant>>({});
   const [isSaving, setIsSaving] = useState(false);
   const [copied, setCopied] = useState<'none' | 'text' | 'html'>('none');
   const [gzhViewMode, setGzhViewMode] = useState<'edit' | 'preview'>('edit');
@@ -71,6 +73,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
   const currentVariant = platformVariants.find(v => v.id === selectedVariantId) || platformVariants[0] || null;
 
   useEffect(() => {
+    setReviewed({});
     if (currentVariant) {
       setEditingContent(currentVariant.content || '');
       setEditingTitle(currentVariant.title || '');
@@ -171,7 +174,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
       if (currentVariant) {
         const status = targetStatus === 'ready' ? 'ready' : currentVariant.status === 'published' ? 'published' : 'draft';
         const updated = await api.updateVariant(currentProject.id, currentVariant.id, {
-          title: editingTitle, content: editingContent, status,
+          ...reviewed, title: editingTitle, content: editingContent, status,
           covers: currentVariant.covers || [], cardPageTexts: cardTexts, channelsProfiles,
         });
         replaceVariant(currentProject.id, updated);
@@ -186,6 +189,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
       }
       showToast(targetStatus === 'ready' ? '变体素材已齐套，已标记为「已就绪 (Ready)」' : '草稿已保存 (⌘S)', 'success');
       if (targetStatus === 'ready') onRefreshKpi?.();
+      return true;
     } catch (e: any) { showToast((targetStatus === 'ready' ? '标记就绪失败: ' : '保存失败: ') + e.message, 'error'); }
     finally { setIsSaving(false); }
   };
@@ -197,47 +201,80 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
     api.updateVariant(currentProject.id, currentVariant.id, { covers: newCovers }).catch(console.error);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !currentProject || !currentVariant) return;
     setIsUploadingMedia(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const isVid = file.type.startsWith('video/') || /\.(mp4|mov)$/i.test(file.name);
-        const res = await api.uploadMedia(file.name, reader.result as string, isVid ? 'video' : 'image');
-        if (isVid) {
-          const baseVideo = { id: res.assetId, url: res.url, path: res.path, name: res.filename };
-          const updated = await api.updateVariant(currentProject.id, currentVariant.id, { videoUrl: res.url, videoPath: res.path, videoId: res.assetId, videoName: res.filename });
-          await api.updateProject(currentProject.id, { baseVideo });
-          patchProject(currentProject.id, p => ({ ...p, baseVideo, variants: p.variants.map(v => (v.id === updated.id ? updated : v)) }));
-          showToast(`视频「${file.name}」已上传并通过完整性校验`, 'success');
-        } else {
-          const newCover: VariantCover = {
-            id: res.assetId, name: file.name, usage: selectedPlatform === 'channels' ? 'channels_vertical' : 'primary',
-            ratio: res.ratio || (res.width && res.height ? `${res.width}:${res.height}` : '3:4'),
-            url: res.url, prompt: '', verifiedOnDisk: true, width: res.width, height: res.height,
-          };
-          const updated = await api.updateVariant(currentProject.id, currentVariant.id, { covers: [...(currentVariant.covers || []), newCover] });
-          replaceVariant(currentProject.id, updated);
-          showToast(`图片「${file.name}」已落盘 (${res.width}×${res.height})`, 'success');
-        }
-      } catch (err: any) { showToast('素材上传失败: ' + err.message, 'error'); }
-      finally { setIsUploadingMedia(false); if (fileInputRef.current) fileInputRef.current.value = ''; }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const isVid = file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(file.name);
+      if (isVid) {
+        const res = await api.uploadVideo(file);
+        const baseVideo = { id: res.assetId, url: res.url, path: res.path, name: res.filename };
+        await api.updateVariant(currentProject.id, currentVariant.id, { videoUrl: res.url, videoPath: res.path, videoId: res.assetId, videoName: res.filename });
+        const saved = await api.updateProject(currentProject.id, { baseVideo });
+        patchProject(currentProject.id, () => saved);
+        onRefreshKpi?.();
+        showToast(`视频「${file.name}」已上传并通过完整性校验`, 'success');
+      } else {
+        const image = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error('本机读取图片失败'));
+          reader.readAsDataURL(file);
+        });
+        const res = await api.uploadMedia(file.name, image, 'image');
+        const newCover: VariantCover = {
+          id: res.assetId, name: file.name, usage: selectedPlatform === 'channels' ? 'channels_vertical' : 'primary',
+          ratio: res.ratio || (res.width && res.height ? `${res.width}:${res.height}` : '3:4'),
+          url: res.url, prompt: '', verifiedOnDisk: true, width: res.width, height: res.height,
+        };
+        const updated = await api.updateVariant(currentProject.id, currentVariant.id, { covers: [...(currentVariant.covers || []), newCover] });
+        replaceVariant(currentProject.id, updated);
+        showToast(`图片「${file.name}」已落盘 (${res.width}×${res.height})`, 'success');
+      }
+    } catch (err: any) { showToast('素材上传失败: ' + err.message, 'error'); }
+    finally { setIsUploadingMedia(false); if (fileInputRef.current) fileInputRef.current.value = ''; }
   };
 
+  const reviewKeys = ['candidateTitles', 'tags', 'threadPosts', 'cardTexts'] as const;
+  const reviewLabels = ['备选标题', '标签', '串文', '卡片'];
+  const reviewFields = reviewKeys.flatMap((key, i) => (reviewed[key] || currentVariant?.[key] || [])
+    .map((value, j) => ({ value, label: reviewLabels[i] + ' ' + (j + 1) })));
+  const applyReview = ([title, content, ...other]: string[]) => {
+    setEditingTitle(title); setEditingContent(content);
+    const next: Partial<PlatformVariant> = {};
+    let idx = 0;
+    for (const key of reviewKeys) {
+      const values = reviewed[key] || currentVariant?.[key];
+      if (values) next[key] = values.map(() => other[idx++]);
+    }
+    setReviewed(next);
+    setCardTexts(Object.fromEntries(Object.keys(cardTexts).map(key => [key, other[idx++]])));
+  };
+  const handleCopyPlain = async () => {
+    try {
+      await copyChecked(editingContent);
+      setCopied('text'); setTimeout(() => setCopied('none'), 2000);
+      showToast('已复制纯文本到剪贴板', 'success');
+    } catch (e: any) { showToast(e.message, 'error'); }
+  };
   const handleCopyGzhRich = async () => {
     if (!editingContent) return;
-    const html = generateWeChatHtml(editingTitle, editingContent, currentVariant?.covers || []);
+    const rich = generateWeChatHtml(editingTitle, editingContent, currentVariant?.covers || []);
     try {
-      if (typeof window.ClipboardItem !== 'undefined') {
-        await navigator.clipboard.write([new window.ClipboardItem({ 'text/plain': new Blob([editingContent], { type: 'text/plain' }), 'text/html': new Blob([html], { type: 'text/html' }) })]);
-      } else await navigator.clipboard.writeText(editingContent);
+      const [plain, html] = await checkedTexts([editingContent, rich]);
+      try {
+        await navigator.clipboard.write([new window.ClipboardItem({
+          'text/plain': new Blob([plain], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        })]);
+      } catch {
+        await navigator.clipboard.writeText(plain);
+        return showToast('已降级复制经复核的纯文本', 'info');
+      }
       setCopied('html'); setTimeout(() => setCopied('none'), 2500);
       showToast('公众号富文本已复制，可直接在公众号后台粘贴', 'success');
-    } catch { await navigator.clipboard.writeText(editingContent); showToast('已降级复制纯文本 Markdown', 'info'); }
+    } catch (e: any) { showToast(e.message, 'error'); }
   };
 
   const handleConfirmPublish = async () => {
@@ -249,9 +286,19 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
     } catch (e: any) { showToast('发布确认失败: ' + e.message, 'error'); }
   };
 
+  const needsSave = currentVariant
+    ? editingTitle !== (currentVariant.title || '') || editingContent !== (currentVariant.content || '') || Object.keys(reviewed).length > 0
+    : currentProject && (editingTitle !== (currentProject.title || '') || editingContent !== (currentProject.masterDraft.revisions?.[0]?.content || ''));
   const handleSendToMaitian = async () => {
     if (!currentProject) return showToast('请先选择一个内容项目', 'warning');
-    if (onOpenInMaitian) return onOpenInMaitian(currentProject.id);
+    if (isSaving || isUploadingMedia) return;
+    if (needsSave && !(await saveVariant('draft'))) return;
+    if (onOpenInMaitian) {
+      onOpenInMaitian(currentProject.id);
+      // Keep the project list in sync when returning from distribution.
+      onRefreshKpi?.();
+      return;
+    }
     try {
       setIsExportingMaitian(true);
       const bundle = await api.exportMaitianBundle({ projectId: currentProject.id });
@@ -262,12 +309,12 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
 
   return (
     <div className="studio-page">
-      <input type="file" ref={fileInputRef} onChange={handleFileUpload} className="hidden" accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime" />
+      <input type="file" ref={fileInputRef} onChange={handleFileUpload} className="hidden" accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,.mkv,video/webm" />
       <PageHeader eyebrow="内容项目 · 版本管理" title="多平台版本工坊"
         description="管理母稿与多格式变体，检查铁律、朱雀检测结果、公众号排版和视频号双封面。">
         {currentProject && (
-          <button type="button" onClick={handleSendToMaitian} disabled={isExportingMaitian} className="btn-secondary">
-            {isExportingMaitian ? '打包中...' : '送入麦田多平台填表'}
+          <button type="button" onClick={handleSendToMaitian} disabled={isExportingMaitian || isSaving || isUploadingMedia} className="btn-secondary">
+            {isExportingMaitian ? '打包中...' : needsSave ? '保存并送入麦田多平台填表' : '送入麦田多平台填表'}
           </button>
         )}
         <button onClick={() => setNewProj(p => ({ ...p, open: true }))} className="btn-primary">
@@ -329,6 +376,10 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
                     <input type="text" value={editingTitle} onChange={e => setEditingTitle(e.target.value)} placeholder="输入适合该平台调性的标题..." className="field" />
                   </label>
 
+                  <RedactionGuardPanel key={currentVariant?.id || currentProject.id + selectedPlatform}
+                    fields={[{ label: '标题', value: editingTitle }, { label: '正文', value: editingContent }, ...reviewFields,
+                      ...Object.values(cardTexts).map((value, i) => ({ label: '分页 ' + (i + 1), value }))]}
+                    onApply={applyReview} />
                   <CopywritingScannerBar content={editingContent} onChangeContent={setEditingContent} platform={selectedPlatform} format={currentVariant?.format || 'article'} compact />
 
                   {selectedPlatform === 'gzh' && (
@@ -356,7 +407,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
                         <label className="text-[11px] font-semibold text-muted">{PLATFORM_LABELS[selectedPlatform].name} 专用发布正文</label>
                         <div className="flex items-center space-x-3">
                           <button type="button" onClick={() => { setEditingContent(currentProject.masterDraft.revisions?.[0]?.content || ''); showToast('已从最新母稿同步填入正文', 'info'); }} className="text-[11px] text-muted hover:text-primary flex items-center space-x-1"><ArrowDownToLine className="w-3 h-3" /><span>从母稿同步</span></button>
-                          <button type="button" onClick={() => { navigator.clipboard.writeText(editingContent); setCopied('text'); setTimeout(() => setCopied('none'), 2000); showToast('已复制纯文本到剪贴板', 'success'); }} className="text-[11px] text-accent hover:underline flex items-center space-x-1">
+                          <button type="button" onClick={handleCopyPlain} className="text-[11px] text-accent hover:underline flex items-center space-x-1">
                             {copied === 'text' ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3" />}<span>{copied === 'text' ? '已复制' : '复制纯文本'}</span>
                           </button>
                         </div>
@@ -396,7 +447,7 @@ export const ProjectStudio: React.FC<ProjectStudioProps> = ({
                       )}
 
                       {selectedPlatform === 'channels' && <ChannelsCoverPanel covers={currentVariant.covers || []} channelsProfiles={channelsProfiles} onChangeProfiles={setChannelsProfiles} />}
-                      <MultiCardComposerPanel project={currentProject} variant={currentVariant} liveContent={editingContent} cardTexts={cardTexts} onChangeCardTexts={setCardTexts} onUpdateCovers={handleUpdateCovers} />
+                      <MultiCardComposerPanel project={currentProject} variant={{ ...currentVariant, ...reviewed, title: editingTitle, content: editingContent }} liveContent={editingContent} cardTexts={cardTexts} onChangeCardTexts={setCardTexts} onUpdateCovers={handleUpdateCovers} />
 
                       {!currentVariant.covers?.length && <div className="empty-state">暂无封面图片，点击上方「上传真实素材」或通过交接包将图片落盘</div>}
                       {currentVariant.covers?.some(c => c.needsReview) && <div className="px-3 py-2 rounded-xl bg-warning/10 border border-subtle text-xs text-warning flex items-center space-x-1.5"><AlertTriangle className="w-4 h-4 text-warning shrink-0" /><span>母稿正文已更新，请核验旧封面文字是否仍与新修订一致</span></div>}

@@ -1,3 +1,5 @@
+import { uploadDone } from './upload-status.js';
+import { startVideo, waitForForm, beginBody, review } from './common.js';
 import { evaluate, setFiles, insertText, pressKey, sleep, waitFor, setValue, byText, click, fire } from '../cdp.js';
 import { checkTitle } from './common.js';
 
@@ -8,25 +10,43 @@ const TAG_INPUT = `(document.querySelector('input[placeholder="按回车键Enter
 const TAGS = `[...document.querySelectorAll('.tag-pre-wrp .label-item-v2-content')].map(e=>e.innerText.trim())`;
 
 // 主封面槽里出现了真图（不再是「添加主封面」的空位）
-const COVER_SET = `(()=>{const e=document.querySelector('.cover-module-main .cover-empty'); return !e || !e.offsetParent})()`;
-const IMG_INPUT = `[...document.querySelectorAll('input[type=file]')].find(i=>/image\\/png/.test(i.accept))`;
-const CLOSE_MODAL = `(()=>{const m=[...document.querySelectorAll('*')].find(e=>e.childElementCount===0&&e.textContent.trim()==='封面制作'&&e.getClientRects().length);
-  let p=m; for(let i=0;i<6&&p;i++){const x=p.querySelector('[class*=close]'); if(x){x.click(); return true} p=p.parentElement} return false})()`;
-
+const COVER_PREVIEW = `(()=>{const root=document.querySelector('.cover-module-main');
+  if(!root)return '';
+  const image=[...root.querySelectorAll('img')].find(i=>i.getClientRects().length && i.src && !/empty|placeholder/i.test(i.src));
+  if(image)return image.currentSrc||image.src;
+  const bg=[...root.querySelectorAll('.cover-slot,[class*=preview],[class*=cover-img]')].find(e=>e.getClientRects().length && getComputedStyle(e).backgroundImage!=='none');
+  return bg ? getComputedStyle(bg).backgroundImage : ''})()`;
+const MODAL = `(()=>{
+  const visible=e=>e?.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
+  const candidates=[...document.querySelectorAll('[role=dialog],[class*=cover-modal],[class*=cover-dialog],[class*=bcc-dialog],[class*=cover-maker],.cover-editor')];
+  const known=candidates.filter(e=>visible(e)&&e.querySelector('input[type=file]')&&/封面|裁剪/.test(e.innerText)).at(-1);
+  if(known)return known;
+  let p=[...document.querySelectorAll('div,span,h3')].find(e=>!e.childElementCount && e.textContent.trim()==='封面制作' && visible(e));
+  for(let i=0;i<8&&p&&p!==document.body;i++,p=p.parentElement)if(p.querySelector('input[type=file]'))return p;
+  return null})()`;
+const IMG_INPUT = `[...(${MODAL}?.querySelectorAll('input[type=file]')||[])].find(i=>/image|png|jpe?g/.test(i.accept))`;
+const CONFIRM = `[...(${MODAL}?.querySelectorAll('button,[role=button],.bcc-button')||[])].find(e=>
+  /^(完成|确认|确定)$/.test(e.innerText.trim())&&e.getClientRects().length&&!e.disabled&&!/disabled|loading/.test(e.className))`;
 async function setCover(T, file) {
-  const open = await evaluate(T, `!![...document.querySelectorAll('*')].find(e=>e.childElementCount===0&&e.textContent.trim()==='封面制作'&&e.getClientRects().length)`);
-  if (!open) await evaluate(T, `document.querySelector('.cover-module-main .cover-empty, .cover-module-main .cover-slot').click()`);
-  if (!await waitFor(T, `!!${IMG_INPUT}`, 15000)) throw new Error('封面弹窗没有打开');
-  await sleep(1000);
-  await evaluate(T, `(()=>{const c=document.querySelector('.operation .sync'); if(c && c.querySelector('input').value!=='true') c.querySelector('label.sync-checkbox').click(); return 1})()`);
-  await sleep(500);
+  const before = await evaluate(T, COVER_PREVIEW);
+  if (!await evaluate(T, `!!(${MODAL})`)) {
+    const entry = `[...document.querySelectorAll('.cover-module-main .cover-empty,.cover-module-main .cover-slot,.cover-module-main .edit-text')].find(e=>e.getClientRects().length)`;
+    if (!await click(T, entry)) throw new Error('找不到封面制作入口');
+  }
+  if (!await waitFor(T, `!!(${IMG_INPUT})`, 6500, 160)) throw new Error('没有找到封面弹窗里的图片框');
+  const sync = `(()=>{const c=${MODAL}?.querySelector('.operation .sync'); const i=c?.querySelector('input');
+    if(i&&!i.checked)(c.querySelector('label.sync-checkbox')||i).click();return i?.checked||false})()`;
+  await evaluate(T, sync);
   await setFiles(T, IMG_INPUT, [file]);
-  await sleep(4500);
-  await click(T, byText('完成'));
-  await sleep(2500);
+  const ready = `!!(${CONFIRM})&&!${MODAL}?.querySelector('[aria-busy=true],.uploading,.loading:not([style*="display: none"])')`;
+  await sleep(400);
+  if (!await waitFor(T, ready, 12000, 200)) throw new Error('B 站封面未载入，请检查裁剪框');
+  await evaluate(T, sync);
+  if (!await click(T, CONFIRM)) throw new Error('封面弹窗里找不到完成按钮');
+  const applied = await waitFor(T, `!${MODAL}&&!!${COVER_PREVIEW}&&${COVER_PREVIEW}!==${JSON.stringify(before)}`, 10000, 220);
+  if (!applied) throw new Error('没看到更新后的封面，请检查 B 站原页');
 }
 
-// 定时发布：打开开关 → 日历里点日期（跨月就翻页）→ 时间面板点小时、分钟
 const TC = '.time-container';
 async function schedule(ctx) {
   const T = ctx.tabId, s = ctx.schedule;
@@ -64,37 +84,9 @@ export default {
 
   async fill(ctx) {
     const { tabId: T, p } = ctx;
-    await sleep(700);
-    await setFiles(T, VIDEO_INPUT, [ctx.video]);
-    ctx.log('视频开始上传');
-    let formReady = await waitFor(T, `!!${TITLE}`, 15000, 350);
-    if (!formReady) {
-      ctx.note('稿件表单尚未弹出，切前台重新触发一次视频选择');
-      await ctx.withFocus(async () => {
-        await setFiles(T, VIDEO_INPUT, [ctx.video]).catch(() => {});
-        await evaluate(T, `(()=>{const i=${VIDEO_INPUT}; if(i){i.dispatchEvent(new Event('change',{bubbles:true}));} return 1})()`).catch(() => {});
-        await sleep(1000);
-      });
-      formReady = await waitFor(T, `!!${TITLE}`, 35000, 400);
-    }
-    if (!formReady) throw new Error('上传后没有出现稿件表单');
-    await sleep(800);
-
-    // 封面：B 站的封面编辑器要渲染画布，后台标签页里做不成，切到前台做，做完回读确认
-    const cover = ctx.cover('4x3');
-    if (cover) {
-      await ctx.withFocus(async () => {
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          await setCover(T, cover);
-          if (await evaluate(T, COVER_SET)) { ctx.log('封面：4:3（16:9 同步）'); return; }
-          await evaluate(T, CLOSE_MODAL); await sleep(800);
-        }
-        ctx.fail('封面没设上，请手动上传 4:3 封面');
-      });
-    }
-
+    await startVideo(ctx, VIDEO_INPUT);
+    await waitForForm(ctx, `!!${TITLE}`);
     await setValue(T, TITLE, p.title);
-    await sleep(300);
     await checkTitle(ctx, `${TITLE}.value`, p.title);
 
     const desc = await evaluate(T, `(()=>{const ed=[...document.querySelectorAll('.ql-editor')].find(e=>(e.dataset.placeholder||'').startsWith('填写更全面'));
@@ -121,21 +113,32 @@ export default {
     }
     const got = await evaluate(T, TAGS);
     ctx.log(`标签：${got.join('、')}`);
-    if (skipped.length) ctx.note(`B 站拒收、已跳过的标签：${skipped.join('、')}`);
+    if (skipped.length) review(ctx, `B 站拒收、已跳过的标签：${skipped.join('、')}`);
     // 分区：固定「人工智能」（2026-11-13 麦当），publish.json 可用 p.category 覆盖
-    const cat = p.category || '人工智能';
+    const cat = p.category;
     const CUR = `(document.querySelector('.video-human-type .select-item-cont')?.innerText||'').trim()`;
-    if (await evaluate(T, CUR) !== cat) {
+    if (cat && await evaluate(T, CUR) !== cat) {
       await evaluate(T, `document.querySelector('.video-human-type .select-controller')?.click()`); await sleep(800);
       await evaluate(T, `[...document.querySelectorAll('.video-human-type .item-cont-main')].find(e=>e.innerText.trim()===${JSON.stringify(cat)})?.click()`); await sleep(800);
     }
     const gotCat = await evaluate(T, CUR);
-    if (gotCat === cat) ctx.log(`分区：${cat}`); else ctx.fail(`分区没选上：页面上是「${gotCat}」，应该是「${cat}」`);
+    if (!cat && (!gotCat || /请选择/.test(gotCat))) review(ctx, '请核对 B 站分区');
+    else if (!cat) ctx.log(`当前分区 · ${gotCat}`);
+    else if (gotCat === cat) ctx.log(`分区：${cat}`); else ctx.fail(`分区没选上：页面上是「${gotCat}」，应该是「${cat}」`);
     if (ctx.schedule) await schedule(ctx);
-    ctx.note('还需要你选「创作声明」（必填）');
+    if (!ctx.direct) review(ctx, '请在 B 站选择创作声明');
   },
 
-  uploadDone: `document.body.innerText.includes('上传完成')`,
+  async afterUpload(ctx) {
+    const file = ctx.cover('4x3');
+    if (!file || ctx._doneCovers?.has('4x3')) return;
+    await ctx.withFocus(() => setCover(ctx.tabId, file));
+    ctx.coverDone?.('4x3');
+    ctx.log('4:3 封面已回读');
+  },
+
+  uploadDone: uploadDone('bilibili'),
+  readBack: `[${TITLE}?.value,[...document.querySelectorAll('.ql-editor')].find(e=>(e.dataset.placeholder||'').startsWith('填写更全面'))?.innerText]`,
 
   // 发布后回传链接：稿件管理页的接口能直接拿到 BV 号、状态和定时时间
   links: {

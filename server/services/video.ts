@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import os from 'node:os';
 import { execFileSync, spawn } from 'child_process';
 import { db } from '../db.js';
 
 const FFMPEG_PATHS = [
-  '/Users/liangxiaoling/Documents/Playground/bin/ffmpeg',
+  path.join(os.homedir(), 'Documents/Playground/bin/ffmpeg'),
   '/usr/local/bin/ffmpeg',
   '/opt/homebrew/bin/ffmpeg',
   '/usr/bin/ffmpeg',
@@ -44,7 +45,7 @@ export function checkFfmpegAvailability(): { available: boolean; path: string | 
 }
 
 /** Validate container header (MP4/MOV ftyp or WebM/MKV EBML) and FFmpeg decode (timeouts tolerated). */
-export function validateVideoIntegrity(filePath: string): { valid: boolean; error?: string } {
+export function validateVideoIntegrity(filePath: string, strictTimeoutMs?: number): { valid: boolean; error?: string } {
   if (!fs.existsSync(filePath)) return { valid: false, error: '文件不存在' };
   const { size } = fs.statSync(filePath);
   if (size < 64) return { valid: false, error: '视频文件过小或为空' };
@@ -60,9 +61,11 @@ export function validateVideoIntegrity(filePath: string): { valid: boolean; erro
   const ffmpeg = getFfmpegPath();
   if (ffmpeg) {
     try {
-      execFileSync(ffmpeg, ['-nostdin', '-v', 'error', '-i', filePath, '-f', 'null', '-'], { stdio: 'pipe', timeout: 30000 });
+      execFileSync(ffmpeg, ['-nostdin', '-v', 'error', ...(strictTimeoutMs ? ['-xerror'] : []), '-i', filePath, '-f', 'null', '-'],
+        { stdio: 'pipe', timeout: strictTimeoutMs ?? 30000 });
     } catch (err: any) {
       if (err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM') {
+        if (strictTimeoutMs) return { valid: false, error: '解码检查超时' };
         console.warn(`[WARN] FFmpeg video decode timed out for ${filePath}, accepting valid container format`);
         return { valid: true };
       }

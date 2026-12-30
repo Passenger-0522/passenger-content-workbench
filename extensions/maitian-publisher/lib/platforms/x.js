@@ -1,3 +1,5 @@
+import { uploadDone } from './upload-status.js';
+import { startVideo } from './common.js';
 import { evaluate, setFiles, sleep, waitFor, focusEnd, typeLines } from '../cdp.js';
 
 const BOX = `document.querySelector('[data-testid=tweetTextarea_0]')`;
@@ -32,19 +34,19 @@ export default {
 
   async fill(ctx) {
     const { tabId: T, p } = ctx;
-    await focusEnd(T, BOX);
+    if (await evaluate(T, `!!(${BOX}?.innerText?.trim() || document.querySelector('[data-testid=attachments]'))`)) throw new Error('X 发帖框里已有草稿，已保留原内容');
+    if (!await focusEnd(T, BOX)) throw new Error('X 正文输入框未就绪');
     await typeLines(T, p.text);
     ctx.log(`正文：${p.text.length} 字`);
     if (ctx.video) {
-      await setFiles(T, `document.querySelector('input[data-testid=fileInput]')`, [ctx.video]);
-      ctx.log('视频开始上传');
-      await sleep(1800);
+      await startVideo(ctx, `document.querySelector('input[data-testid=fileInput]')`);
     }
     if (ctx.schedule) await schedule(ctx);
     ctx.note('不要关掉发帖框，关掉会丢失');
   },
 
-  uploadDone: `(()=>{const t=document.body?.innerText||''; if (/Uploading\\s*\\(\\d+%\\)|正在上传|上传中/.test(t)) return false; return !!document.querySelector('[data-testid="attachments"], [data-testid="videoComponent"], video, [aria-label*="Remove media"], [aria-label*="移除媒体"]') || !/Uploading/.test(t);})()`,
+  uploadDone: uploadDone('x'),
+  readBack: `['',${BOX}?.innerText]`,
 
   // 发布后回传链接：先看主页有没有发出来，没有再看定时列表
   links: {

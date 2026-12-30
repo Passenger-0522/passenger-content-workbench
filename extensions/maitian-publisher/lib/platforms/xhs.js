@@ -1,3 +1,5 @@
+import { uploadDone } from './upload-status.js';
+import { startVideo, waitForForm, beginBody, review } from './common.js';
 import { evaluate, setFiles, sleep, waitFor, setValue, focusEnd, typeLines, pressKey, hover, click, byText, fire, insertText } from '../cdp.js';
 import { pickTopics, checkTitle } from './common.js';
 
@@ -30,87 +32,92 @@ export default {
 
   async fill(ctx) {
     const { tabId: T, p } = ctx;
-    await setFiles(T, VIDEO_INPUT, [ctx.video]);
-    ctx.log('视频开始上传');
-    if (!await waitFor(T, `!!${TITLE}`, 30000, 300)) throw new Error('上传后没有出现笔记表单');
-    await sleep(600);
+    await startVideo(ctx, VIDEO_INPUT);
+    await waitForForm(ctx, `!!${TITLE} && !!${EDITOR}`);
     await click(T, byText('我知道了'));   // 「PK 封面」引导弹窗，有就关掉
 
     await setValue(T, TITLE, p.title);
-    await sleep(300);
     await checkTitle(ctx, `${TITLE}.value`, p.title);
 
-    await focusEnd(T, EDITOR);
-    await typeLines(T, p.body);
+    if (await beginBody(ctx, EDITOR, p.body || '')) await typeLines(T, p.body || '');
     if (p.topics && p.topics.length) {
       await pressKey(T, 'Enter'); await pressKey(T, 'Enter');
       // 精准定位小红书话题联想弹层里的选项，绝不误点页面其他无关的 .item 元素；每次点击后验证 a.tiptap-topic 数量是否真正增加
       const XHS_TOPIC_ITEMS = `(()=>{
         const exact = [...document.querySelectorAll('#creator-editor-topic-container .item, [class*=topic-list] .item, [class*=topic-suggest] .item, [class*=mention] .item, .ql-mention-list-item, [class*=topic-popover] [class*=item]')].filter(e => e.getClientRects().length);
-        if (exact.length) return exact;
-        return [...document.querySelectorAll('.item')].filter(e => {
-          if (!e.getClientRects().length) return false;
-          const txt = (e.innerText || '').trim();
-          return txt.startsWith('#') || /浏览|参与|话题/.test(txt);
-        });
+        return exact;
       })()`;
       const XHS_TOPIC_COUNT = `(${EDITOR}?.querySelectorAll('a.tiptap-topic, [data-type="topic"], .tiptap-topic, a[data-topic]').length || 0)`;
       const picked = await pickTopics(ctx, p.topics, XHS_TOPIC_ITEMS, {
         editorExpr: EDITOR,
         countExpr: XHS_TOPIC_COUNT,
+        loadingExpr: `[...document.querySelectorAll('.tippy-content, #creator-editor-topic-container')].some(e => e.getClientRects().length && e.innerText.trim().startsWith('加载中'))`,
       });
       ctx.log(`话题：${picked.join('、') || '无'}`);
     }
     const len = await evaluate(T, `${EDITOR}.innerText.length`);
     ctx.log(`正文：${p.body.length} 字（编辑器 ${len}）`);
     if (ctx.schedule) await schedule(ctx);
-    ctx.note('封面要等视频上传完才能设置，传完会自动补上');
+    if (ctx.cover('3x4')) ctx.note('视频上传后自动补竖封面');
   },
 
-  uploadDone: `(()=>{const t=document.body?.innerText||''; return !/上传中|取消上传|正在上传/.test(t) && (t.includes('重新上传') || t.includes('上传成功') || !!document.querySelector('.cover .default, .cover-edit-entry-text'))})()`,
+  uploadDone: uploadDone('xhs'),
+  readBack: `[${TITLE}?.value,${EDITOR}?.innerText]`,
 
-  // 视频传完后：前台悬停封面 → 打开封面编辑器 → 自动切「上传封面」→ 上传 3:4 → 裁剪 3:4 → 完成
+  // 视频传完后：前台悬停封面左侧缩略图（避开右侧AI推荐区）→ 打开封面编辑器 → 上传 3:4 → 强制切「裁剪」→ 选中并回读确认 3:4 生效 → 完成
   async afterUpload(ctx) {
     const T = ctx.tabId;
     const cover = ctx.cover('3x4');
     if (!cover) return;
     await ctx.withFocus(async () => {
-      const COVER_BOX = `(document.querySelector('.cover .default') || document.querySelector('.cover-container, [class*=cover-wrapper], .cover'))`;
-      const EDIT_BTN = `(document.querySelector('.cover-edit-entry-text') || ${byText('编辑封面')} || ${byText('设置封面')} || ${byText('修改封面')} || ${byText('选择封面')})`;
-      const IMG = `([...document.querySelectorAll('input[type=file]')].filter(i=>/image|png|jpg|jpeg|webp/i.test(i.accept||'')).at(-1) || [...document.querySelectorAll('[class*=modal] input[type=file], [class*=dialog] input[type=file], .d-modal input[type=file]')].at(-1))`;
-
-      if (await evaluate(T, `!!${COVER_BOX}`)) {
-        await hover(T, COVER_BOX).catch(() => {});
-        await sleep(500);
+      // 严禁悬停整个 .cover / .cover-container（宽 632px，中心会落到右侧 AI 推荐封面区导致 hover 失效）
+      const COVER_THUMB = `(document.querySelector('.cover .default') || document.querySelector('.cover > div:first-child') || document.querySelector('[class*=cover-box]'))`;
+      // 严禁兜底 byText('设置封面')——那会点到封面区上方的静态标题文字！
+      const EDIT_BTN = `(document.querySelector('.cover-edit-entry-text') || document.querySelector('.cover-edit-stack') || ${byText('编辑封面')} || ${byText('修改封面')} || ${byText('更换封面')})`;
+      const DIALOG = `([...document.querySelectorAll('.d-modal.cover-modal')].find(d=>d.getClientRects().length&&d.innerText.includes('设置封面')) ||
+        [...document.querySelectorAll('[role=dialog],[class*=modal],[class*=dialog],[class*=cover-editor],.d-modal')]
+        .filter(d=>d.getClientRects().length&&getComputedStyle(d).visibility!=='hidden' &&
+          /上传封面|上传图片|本地上传|裁剪|截取视频帧/.test(d.innerText)).at(-1))`;
+      const IMG = `[...(${DIALOG}?.querySelectorAll('input[type=file]')||[])]
+        .filter(i=>/image|png|jpe?g|webp/i.test(i.accept||'')).at(-1)`;
+      const src = `(()=>{const t=${COVER_THUMB};return t?.style.backgroundImage||t?.src||t?.querySelector('img:not(.coverDetectTag)')?.src||''})()`;
+      const before = await evaluate(T, src);
+      if (!await evaluate(T, `!!(${DIALOG})`)) {
+        await hover(T, COVER_THUMB).catch(() => {});
+        if (!await waitFor(T, `!!(${EDIT_BTN})`, 3500, 140) || !await click(T, EDIT_BTN)) throw new Error('找不到「编辑封面」入口');
       }
-      let opened = await click(T, EDIT_BTN);
-      if (!opened) {
-        opened = await evaluate(T, `(()=>{const b=${EDIT_BTN}; if(!b) return false; b.click(); return true})()`);
-      }
-      if (!opened) throw new Error('找不到「编辑封面」入口');
-      await sleep(1000);
-
-      // 新版小红书封面弹窗可能默认停在「截取视频帧」页签，需要先点「上传封面 / 本地上传」才会渲染图片 input
-      let hasImg = await waitFor(T, `!!${IMG}`, 4000, 300);
-      if (!hasImg) {
-        for (const tabText of ['上传封面', '本地上传', '上传图片', '更换封面']) {
-          if (await click(T, byText(tabText))) { await sleep(800); break; }
+      if (!await waitFor(T, `!!(${DIALOG})`, 5000, 150)) throw new Error('小红书封面弹窗未显示');
+      if (!await evaluate(T, `!!(${IMG})`)) {
+        for (const text of ['上传封面', '本地上传', '上传图片', '更换封面']) {
+          if (await click(T, byText(text, DIALOG))) break;
         }
-        hasImg = await waitFor(T, `!!${IMG}`, 15000, 350);
       }
-      if (!hasImg) throw new Error('封面编辑器没有打开（未找到图片上传框）');
-      await sleep(700);
+      if (!await waitFor(T, `!!(${IMG})`, 7000, 160)) throw new Error('封面编辑器没有图片上传框');
       await setFiles(T, IMG, [cover]);
-      await sleep(3000);
-      await click(T, byText('裁剪')).catch(() => {});
-      await sleep(800);
-      await click(T, `(${byText('3:4')})?.parentElement || ${byText('3:4')}`).catch(() => {});
-      await sleep(1000);
-      const done = (await click(T, byText('完成'))) || (await click(T, byText('确定'))) || (await click(T, byText('确认')));
-      if (!done) throw new Error('封面编辑器里找不到「完成/确定」');
-      await sleep(2200);
-      const ok = await evaluate(T, `document.body.innerText.includes('封面效果评估通过')`).catch(() => false);
-      ctx.log(`封面：3:4${ok ? '（平台评估通过）' : ''}`);
+      const crop = byText('裁剪', DIALOG);
+      if (await waitFor(T, `!!(${crop})`, 4500, 160)) await click(T, crop);
+      const ratio = `[...(${DIALOG}?.querySelectorAll('.ratio-option,[role=radio]')||[])]
+        .find(e=>e.getClientRects().length&&e.innerText.trim().replace('：',':')==='3:4')`;
+      const active = `(()=>{const e=${ratio};return !!(e?.classList.contains('active')||e?.getAttribute('aria-checked')==='true')})()`;
+      if (!await waitFor(T, `!!(${ratio})`, 1600, 160)) {
+        // The uploader can reset the sidebar to AI editing after loading a photo.
+        const openCrop = `(()=>{const d=${DIALOG}; if(!d)return false;
+          const tabs=[...d.querySelectorAll('.items .item')].filter(e=>e.getClientRects().length&&e.innerText.trim()==='裁剪');
+          if(tabs.length!==1||d.querySelector('.crop-panel'))return false;
+          tabs[0].click();return true})()`;
+        await evaluate(T,openCrop);
+        if (!await waitFor(T, `!!(${ratio})`, 6000, 160)) throw new Error('未找到 3:4 比例选项');
+      }
+      if (!await evaluate(T, active)) await click(T, ratio);
+      if (!await waitFor(T, active, 4000, 150)) throw new Error('竖版裁剪未切到 3:4，已保留原页');
+      const done = `[...(${DIALOG}?.querySelectorAll('button,[role=button],.d-button')||[])]
+        .find(e=>e.getClientRects().length && /^(完成|确定|确认)$/.test(e.innerText.trim()) && !e.disabled && !/disabled|loading/.test(e.className))`;
+      if (!await waitFor(T, `!!(${done})&&!/上传中|正在上传/.test(${DIALOG}?.innerText||'')`, 8000, 180) ||
+          !await click(T, done)) throw new Error('封面弹窗没有可用的完成按钮');
+      if (!await waitFor(T, `!(${DIALOG})`, 8000, 160)) throw new Error('小红书裁剪弹窗没有关闭');
+      const ok = await waitFor(T, `(!!${src}&&${src}!==${JSON.stringify(before)})||document.body.innerText.includes('封面效果评估通过')`, 4000, 200);
+      if (!ok) review(ctx, '已选择 3:4，请核对小红书封面缩略图');
+      else { ctx.coverDone?.('3x4'); ctx.log('已回读 3:4 封面'); }
     });
   },
 

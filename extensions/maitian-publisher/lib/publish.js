@@ -193,7 +193,7 @@ export async function run(project, opts) {
     const ad = ADAPTERS[id];
     const ctx = {
       p, video: abs(p.video || b.video), projectId: b.id, durationSec: b.durationSec || 0,
-      cover: (k) => ((p.covers || []).includes(k) && b.covers[k]) ? abs(b.covers[k]) : null,
+      cover: (k) => ((p.covers || []).includes(k) && b.covers[p.coverKeys?.[k] || k]) ? abs(b.covers[p.coverKeys?.[k] || k]) : null,
       log: st.log, note: st.note, fail: st.fail,
       schedule: b.schedule ? bjTime(b.schedule) : null,
       withFocus: (fn) => withFocus(ctx.tabId, fn),

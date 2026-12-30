@@ -4,6 +4,16 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { db, parseFansCount, getDataDir } from './db.js';
+import { PrivacyError } from './services/redaction-gateway.js';
+import { auditConfirmed, redactionRouter } from './services/redaction/router.js';
+import { checkVariant, privacyFailure, release } from './services/redaction/policy.js';
+import { syncOnUse } from './services/maitianRepo.js';
+import { bundleReceipts } from './services/maitianReceipts.js';
+import { recoverSplit } from './services/maitianNetwork.js';
+import { saveMaitianCopy } from './services/maitianCopy.js';
+import { receiveVideo } from './services/maitianUpload.js';
+import { prepareExport, previewCover } from './services/maitianPrepare.js';
+import { bundleDirectory, bundleConfig } from './services/redaction/bundle.js';
 import {
   fetchTikHubTrends, getSchedulerState, saveSchedulerState,
   runDailyScheduledSearch, checkSchedulerTick, getSearchTraces,
@@ -26,7 +36,7 @@ import {
   getMaitianProxyConfig, saveMaitianProxyConfig, buildMaitianPacScript, probeMaitianChromeExitIps,
 } from './services/maitianRunner.js';
 import {
-  startMaitianAutoFill, getMaitianAutoFillJob, stopMaitianAutoFill, focusMaitianAutoFillTab,
+  stopForShutdown, startMaitianAutoFill, getMaitianAutoFillJob, stopMaitianAutoFill, focusMaitianAutoFillTab,
 } from './services/maitianAutoFill.js';
 import { getAllLiveSkillsSummary } from './services/skillRuntime.js';
 import {
@@ -59,7 +69,8 @@ import {
   invalidateMobileSnapshotCache, pushSnapshotToCloudflare, rotateMobileAccessKey, startMobileGatewayServer,
 } from './services/mobileGateway.js';
 
-dotenv.config();
+const isolatedTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+if (!isolatedTest) dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
@@ -90,8 +101,10 @@ const route = (
   try {
     await fn(req as Request<Record<string, string>>, res);
   } catch (err: any) {
+    if (err instanceof PrivacyError) return void res.status(err.statusCode).json(privacyFailure(err));
     const status = typeof err?.statusCode === 'number' ? err.statusCode : 500;
-    res.status(status).json({ ...errExtra, error: err?.message || fallbackError });
+    const distribution = /^\/api\/(?:redaction|export|maitian\/bundles|capture|handoff|factory\/compile|media\/tts)(?:\/|$)/i.test(req.path);
+    res.status(status).json({ ...errExtra, error: distribution ? fallbackError : err?.message || fallbackError });
   }
 };
 
@@ -130,10 +143,25 @@ const RECEIPT_ERR = { traversal: '禁止路径穿越访问', not_found: '回执�
 function serveSafeAsset(...subDirs: string[]): RequestHandler {
   return (req, res) => {
     const baseDir = path.resolve(db.getDataDir ? db.getDataDir() : path.resolve(process.cwd(), 'data'), ...subDirs);
-    const safePath = path.resolve(baseDir, '.' + req.path);
-    const check = resolveContainedFile(baseDir, safePath, true);
+    // Media previews must never double as a raw download route for incoming
+    // master copies, manifests, HTML, or credentials under the same directory.
+    let relative: string;
+    try { relative = decodeURIComponent(req.path).replace(/^\/+/, ''); }
+    catch { return res.status(400).send('Invalid asset path'); }
+    if (!/\.(?:png|jpe?g|gif|webp|avif|bmp|mp4|mov|mkv|webm|mp3|m4a|aac|wav|ogg)$/i.test(relative)
+        || relative.includes('\\') || relative.includes('\0') || relative.split('/').some(p => p.startsWith('.'))) {
+      return res.status(403).send(ASSET_ERR.traversal);
+    }
+    const safePath = path.resolve(baseDir, relative);
+    const check = resolveContainedFile(baseDir, safePath);
     if (!check.realTarget) return res.status(check.status || 403).send(ASSET_ERR[check.reason || 'error']);
-    res.sendFile(safePath);
+    const stat = fs.lstatSync(safePath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.nlink !== 1 || fs.realpathSync(baseDir) !== path.resolve(fs.realpathSync(getDataDir()), ...subDirs) ||
+        check.realTarget !== path.join(fs.realpathSync(baseDir), relative)) return res.status(403).send(ASSET_ERR.symlink);
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(check.realTarget);
   };
 }
 
@@ -154,7 +182,7 @@ function rejectIfVariantIncomplete(res: Response, format: string, covers: any[],
 function getCurrentRevision(proj: any) {
   const curRevNum = proj.masterDraft?.currentRev || 1;
   const revisions = proj.masterDraft?.revisions || [];
-  const curRev = revisions.find((r: any) => r.rev === curRevNum) || revisions[revisions.length - 1];
+  const curRev = revisions.find((r: any) => r.rev === curRevNum) || revisions[0];
   return {
     curRevNum, curRev, currentBody: curRev?.content || '',
     sourceUrls: proj.sources?.map((s: any) => s.url).filter(Boolean) || [],
@@ -178,6 +206,10 @@ function collectRelativeBundleFiles(rootDir: string): Set<string> {
 
 // --- Security Middleware: Loopback, CORS & Local Token Auth ---
 app.use((req, res, next) => {
+  if (/^\/api\//i.test(req.path)) res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
   if (!isLoopbackHostHeader(req.headers.host) || !isLoopbackAddress(req.socket?.remoteAddress)) {
     return res.status(403).json({ error: 'Forbidden: loopback connection and valid loopback host required' });
   }
@@ -186,7 +218,7 @@ app.use((req, res, next) => {
     if (!isLoopbackOrigin(origin)) return res.status(403).json({ error: 'CORS forbidden: untrusted web origin cannot access API' });
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-workbench-token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-workbench-token, x-redaction-confirm');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -197,11 +229,11 @@ app.get('/api/auth/token', (req, res) => {
   if (!isLoopbackHostHeader(req.headers.host) || !isLoopbackAddress(req.socket?.remoteAddress)) {
     return res.status(403).json({ error: 'Forbidden: token handshake is loopback-only' });
   }
-  res.json({ token: LOCAL_SESSION_TOKEN, loopbackOnly: true });
+  res.json({ token: LOCAL_SESSION_TOKEN, loopbackOnly: true, redactionGateway: 1, maitianFlow: 2, maitianRelease: 1 });
 });
 
 app.use((req, res, next) => {
-  if (MUTATING_METHODS.has(req.method)) {
+  if (MUTATING_METHODS.has(req.method) || req.get('x-redaction-confirm') || /^\/api\/redaction\/rules\/?$/i.test(req.path)) {
     const authHeader = (req.headers['x-workbench-token'] as string) || (req.headers['authorization'] as string);
     if (!isAuthorizedToken(authHeader)) {
       return res.status(401).json({ error: 'Unauthorized: local write API requires valid authentication token' });
@@ -209,11 +241,16 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.use('/api/redaction', redactionRouter());
 
 // --- Safe Asset Serving & Media Upload ---
 app.use('/api/assets/incoming', serveSafeAsset('incoming'));
 app.use('/api/assets/synthesized', serveSafeAsset('media', 'synthesized'));
 app.use('/api/assets/uploads', serveSafeAsset('media', 'uploads'));
+
+app.post('/api/media/video', route('接收视频失败', async (req, res) => {
+  res.json(await receiveVideo(req));
+}));
 
 app.post('/api/media/upload', route('上传处理失败', (req, res) => {
   const { filename, type } = req.body;
@@ -257,6 +294,7 @@ app.get('/api/health', (_req, res) =>
     loopbackOnly: true,
     pid: process.pid,
     uptimeSec: Math.round(process.uptime()),
+    maitianFlow: 2, maitianRelease: 1,
     singleProcessUi: fs.existsSync(path.join(DIST_DIR, 'index.html')),
   })
 );
@@ -317,13 +355,30 @@ app.post('/api/projects', (req, res) => {
   if (!title || !masterContent) return res.status(400).json({ error: '标题与母稿正文不能为空' });
   res.json(db.addProject({ title, masterContent, topicId, sources }));
 });
-app.patch('/api/projects/:id', (req, res) => sendOr404(res, db.updateProject(req.params.id, req.body), '项目不存在'));
+app.patch('/api/projects/:id', (req, res) => {
+  const project = db.getProject(req.params.id);
+  if (!project) return res.status(404).json({ error: '项目不存在' });
+  if (req.body.id !== undefined && req.body.id !== project.id) return res.status(400).json({ error: '项目编号不可修改' });
+  const next = { ...project, ...req.body };
+  if (!Array.isArray(next.variants)) return res.status(400).json({ error: '变体必须为列表' });
+  if (req.body.variants || req.body.title || req.body.status) {
+    for (const variant of next.variants) checkVariant(variant, next.title);
+  }
+  if (['ready', 'published'].includes(next.status)) {
+    release('ready', { title: next.title, content: getCurrentRevision(next).currentBody });
+  }
+  sendOr404(res, db.updateProject(req.params.id, req.body), '项目不存在');
+});
 app.delete('/api/projects/:id', (req, res) =>
   db.deleteProject(req.params.id) ? res.json({ success: true, message: '项目已删除' }) : res.status(404).json({ error: '项目不存在' })
 );
 app.post('/api/projects/:id/revisions', (req, res) => {
   const { content, author = 'user', changeNote } = req.body;
   if (!content) return res.status(400).json({ error: '正文内容不能为空' });
+  const project = db.getProject(req.params.id);
+  if (project && (project.status === 'ready' || project.status === 'published')) {
+    release(project.status === 'published' ? 'publish' : 'ready', { title: project.title, content });
+  }
   sendOr404(res, db.updateProjectMasterDraft(req.params.id, content, author, changeNote), '项目不存在');
 });
 app.post('/api/projects/:id/lock', (req, res) => {
@@ -334,12 +389,14 @@ app.post('/api/projects/:id/lock', (req, res) => {
   res.json({ success: true, locked, project: db.updateProject(req.params.id, { masterDraft: { ...proj.masterDraft, revisions } }) });
 });
 app.post('/api/projects/:id/variants', (req, res) => {
-  if (!db.getProject(req.params.id)) return res.status(404).json({ error: '目标项目不存在' });
+  const project = db.getProject(req.params.id);
+  if (!project) return res.status(404).json({ error: '目标项目不存在' });
   const { platform, format = 'image_text', covers = [], status = 'draft' } = req.body;
   if (!platform || !ALLOWED_VARIANT_PLATFORMS.has(platform)) {
     return res.status(400).json({ error: `不支持的平台枚举：${platform}（仅支持 x / xiaohongshu / gzh / douyin / channels）` });
   }
   if (status === 'ready' && rejectIfVariantIncomplete(res, format, covers, Boolean(req.body.videoUrl || req.body.videoPath))) return;
+  checkVariant(req.body, project.title);
   try {
     res.json(db.addVariant(req.params.id, { ...req.body, status }));
   } catch (err: any) {
@@ -365,14 +422,22 @@ app.patch('/api/projects/:id/variants/:variantId', (req, res) => {
     const hasVideo = Boolean(req.body.videoUrl || req.body.videoPath || variant.videoUrl || variant.videoPath);
     if (rejectIfVariantIncomplete(res, format, covers, hasVideo, variant.status)) return;
   }
+  checkVariant({ ...variant, ...req.body }, proj.title);
   sendOr404(res, db.updateVariant(req.params.id, req.params.variantId, req.body), '版本不存在');
 });
 
 // --- Publishing Confirmation & Twitter (X) Studio ---
+function confirmSafePublish(projectId: string, variantId: string, externalUrl?: string) {
+  const project = db.getProject(projectId);
+  const variant = project?.variants.find(v => v.id === variantId);
+  if (!project || !variant) return null;
+  checkVariant({ ...variant, status: 'published' }, project.title, externalUrl);
+  return db.confirmPublish(projectId, variantId, externalUrl);
+}
 app.post('/api/publish/confirm', (req, res) => {
   const { projectId, variantId, externalUrl } = req.body;
   if (!projectId || !variantId) return res.status(400).json({ error: 'projectId 和 variantId 不能为空' });
-  const result = db.confirmPublish(projectId, variantId, externalUrl);
+  const result = confirmSafePublish(projectId, variantId, externalUrl);
   return result ? res.json({ success: true, ...result }) : res.status(404).json({ error: '项目或版本不存在，无法确认发布' });
 });
 app.get('/api/publish/dashboard', (req, res) => res.json(db.getDashboardPublishStats(req.query.dateKey as string)));
@@ -768,15 +833,21 @@ app.post('/api/scheduler/config', (req, res) => {
 });
 
 // --- Maitian Multi-Platform Publisher & Analytics ---
+app.post('/api/maitian/repository/sync', route('麦田代码同步未完成', async (req,res)=>{
+  if (Object.keys(req.body || {}).length || Object.keys(req.query).length)
+    return res.status(400).json({error:'代码同步不接受路径、仓库或其他选项。'});
+  res.json(await syncOnUse(()=>Boolean(getMaitianAutoFillJob()?.running)));
+}));
 app.get('/api/maitian/status', route('获取麦田运行状态失败', async (req, res) => {
   res.json({ ...(await getMaitianRuntimeStatus(optNum(req.query.cdpPort))), platforms: CREATOR_PLATFORMS });
 }));
 app.post('/api/maitian/chrome/launch', route('启动麦田专用 Chrome 失败', async (req, res) => {
   const { cdpPort, openLoginTabs = false, urls } = req.body || {};
-  res.json(await launchMaitianChrome({ cdpPort: optNum(cdpPort), openLoginTabs: Boolean(openLoginTabs), urls: Array.isArray(urls) ? urls : undefined }));
+  res.json(await launchMaitianChrome({ cdpPort: optNum(cdpPort), openLoginTabs: Boolean(openLoginTabs),
+    loginPlatforms: Array.isArray(req.body?.loginPlatforms) ? req.body.loginPlatforms : undefined, urls: Array.isArray(urls) ? urls : undefined }));
 }));
 app.get('/api/maitian/chrome/logins', route('检测创作者平台登录态失败', async (req, res) => {
-  res.json(await checkCreatorLoginStates(optNum(req.query.cdpPort)));
+  res.json(await checkCreatorLoginStates(optNum(req.query.cdpPort), cleanStr(req.query.platforms)?.split(',')));
 }));
 app.get('/api/maitian/pac', (_req, res) => {
   res.setHeader('Content-Type', 'application/x-ns-proxy-autoconfig; charset=utf-8');
@@ -788,6 +859,7 @@ app.get('/api/maitian/proxy-config', route('读取麦田代理分流配置失败
 }));
 app.post('/api/maitian/proxy-config', route('保存麦田代理分流配置失败', async (req, res) => {
   const { mode, domesticProxy, restart = false, cdpPort } = req.body || {};
+  if (getMaitianAutoFillJob()?.running) return res.status(409).json({ error: '分发进行中，已保留当前浏览器和线路。' });
   const config = saveMaitianProxyConfig({ mode, domesticProxy });
   let runtime = null;
   if (restart) {
@@ -811,9 +883,7 @@ app.post('/api/maitian/bundles/validate', route('麦田文案与工程包校验�
     if (!safeDir.startsWith(bundlesRoot + path.sep) && safeDir !== bundlesRoot) {
       return res.status(403).json({ error: 'Forbidden: bundleDir must reside under maitian-bundles' });
     }
-    const publishJsonFile = path.join(safeDir, 'publish.json');
-    if (!fs.existsSync(publishJsonFile)) return res.status(404).json({ error: `未找到 publish.json: ${publishJsonFile}` });
-    return respond(validateMaitianBundleObject(JSON.parse(fs.readFileSync(publishJsonFile, 'utf-8')), collectRelativeBundleFiles(safeDir)));
+    return respond(validateMaitianBundleObject(bundleConfig(bundleDirectory(safeDir)), collectRelativeBundleFiles(safeDir)));
   }
   if (body.platform && typeof body.platform === 'string') {
     const nested = (body.input && typeof body.input === 'object' ? body.input : null) || (body.copy && typeof body.copy === 'object' ? body.copy : null) || {};
@@ -821,12 +891,24 @@ app.post('/api/maitian/bundles/validate', route('麦田文案与工程包校验�
   }
   res.status(400).json({ error: '请提供 platform（单平台文案防限流校验）或 publishJson / bundleDir（工程包校验）' });
 }));
+app.post('/api/maitian/bundles/copy', route('保存平台文案失败', (req, res) => {
+  res.json(saveMaitianCopy(req.body));
+}));
+app.post('/api/maitian/bundles/preview-cover', route('封面预览失败', async (req, res) => {
+  const { bundleDir, key } = req.body || {};
+  if (typeof bundleDir !== 'string' || !bundleDir || typeof key !== 'string') return res.status(400).json({ error: '请指定工程包和封面。' });
+  res.json(await previewCover(bundleDir, key, cleanStr(req.body.ratio)));
+}));
 app.get('/api/maitian/bundles', route('读取麦田工程包列表失败', (_req, res) => res.json(listMaitianBundles())));
-app.post('/api/maitian/bundles/export', route('编译生成麦田发布工程包失败', (req, res) => {
+app.post('/api/maitian/bundles/export', route('编译生成麦田发布工程包失败', async (req, res) => {
   const { projectId, schedule, episode, requiredTags, platforms } = req.body || {};
   if (!projectId || typeof projectId !== 'string') return res.status(400).json({ error: 'projectId 不能为空' });
-  const exported = exportProjectToMaitianBundle(projectId, {
+  const running = getMaitianAutoFillJob();
+  if (running?.running && path.basename(running.bundleDir) === projectId) return res.status(409).json({ error: '本项目正在填表，已保留这一版素材。' });
+  const exported = await prepareExport(projectId, {
+    expectedUpdatedAt: cleanStr(req.body?.expectedUpdatedAt),
     schedule: schedule || undefined, episode: optNum(episode), requiredTags, platforms: Array.isArray(platforms) ? platforms : undefined,
+    redactionConfirmed: auditConfirmed(req),
   });
   res.json({ success: true, ...exported, bundle: exported });
 }));
@@ -837,6 +919,7 @@ app.post('/api/maitian/publish/open', async (req, res) => {
     if (!target || typeof target !== 'string') return res.status(400).json({ error: 'bundleDir 或 projectId 不能为空' });
     res.json(await openPublishTabsForBundle(target, Array.isArray(platforms) ? platforms : undefined, optNum(cdpPort)));
   } catch (err: any) {
+    if (err instanceof PrivacyError) return res.status(err.statusCode).json(privacyFailure(err));
     res.status(/未找到发布工程配置/.test(err?.message || '') ? 404 : 500).json({ error: err.message || '拉起平台上传页失败' });
   }
 });
@@ -845,28 +928,46 @@ app.post('/api/maitian/publish/autofill', async (req, res) => {
     const { bundleDir, projectId, platforms, cdpPort, mergeRetry } = req.body || {};
     const target = bundleDir || projectId;
     if (!target || typeof target !== 'string') return res.status(400).json({ error: 'bundleDir 或 projectId 不能为空' });
+    if (platforms !== undefined && !Array.isArray(platforms)) return res.status(400).json({ error: '平台选项无效。' });
     const job = await startMaitianAutoFill({
       bundleDir: target,
       platforms: Array.isArray(platforms) ? platforms : undefined,
       cdpPort: optNum(cdpPort),
-      mergeRetry: Boolean(mergeRetry),
+      mergeRetry: mergeRetry === true, force: req.body?.force === true, previousJobId: cleanStr(req.body?.previousJobId),
+      expectedVersion: cleanStr(req.body?.expectedVersion), checkNetwork: req.body?.checkNetwork !== false,
     });
     res.json({ success: true, job });
   } catch (err: any) {
+    if (err instanceof PrivacyError) return res.status(err.statusCode).json(privacyFailure(err));
     res.status(/未找到发布工程配置/.test(err?.message || '') ? 404 : 400).json({ error: err.message || '启动自动上传填表失败' });
   }
 });
+// The old autofill endpoint can never opt in by passing a flag.
+app.post('/api/maitian/publish/release', route('直接发布或核验失败', async (req,res)=>{
+  const { action, bundleDir, platforms, expectedVersion, ai } = req.body || {};
+  if (!['publish','verify'].includes(action) || !cleanStr(bundleDir) || !cleanStr(expectedVersion) ||
+      !Array.isArray(platforms) || !platforms.length || platforms.some(p=>!cleanStr(p)) ||
+      Object.keys(req.body).some(k=>!['action','bundleDir','platforms','expectedVersion','ai'].includes(k)) ||
+      (ai != null && typeof ai !== 'boolean')) return res.status(400).json({error:'请明确指定视频、平台、版本和发布或核验操作。'});
+  const job = await startMaitianAutoFill({action,bundleDir,platforms,expectedVersion,ai});
+  res.json({success:true,job});
+}));
+app.post('/api/maitian/publish/receipts',route('读取本地回执失败',(req,res)=>{
+  const dir=bundleDirectory(cleanStr(req.body?.bundleDir)||'');
+  res.json({receipts:bundleReceipts(path.basename(dir))});
+}));
 app.get('/api/maitian/publish/job', route('读取自动填表进度失败', (_req, res) => {
   res.json({ job: getMaitianAutoFillJob() });
 }));
 app.post('/api/maitian/publish/stop', route('停止自动填表失败', (_req, res) => {
-  res.json({ success: true, ...stopMaitianAutoFill() });
+  res.json({ success: true, ...stopMaitianAutoFill(cleanStr(_req.body?.jobId)) });
 }));
 app.post('/api/maitian/publish/focus', route('切换浏览器标签页失败', async (req, res) => {
   const { tabId, cdpPort } = req.body || {};
   if (!tabId || typeof tabId !== 'string') return res.status(400).json({ error: '缺少 tabId' });
   const ok = await focusMaitianAutoFillTab(tabId, optNum(cdpPort));
-  res.json({ success: ok });
+  if (!ok) return res.status(409).json({ error: '原页面已关闭或已离开创作者后台。' });
+  res.json({ success: true });
 }));
 app.get('/api/maitian/analytics', route('读取全平台长势数据失败', async (req, res) => {
   const [runtime, analytics] = await Promise.all([getMaitianRuntimeStatus(optNum(req.query.cdpPort)), Promise.resolve(getSavedMaitianAnalytics())]);
@@ -1197,6 +1298,17 @@ app.delete('/api/video/transcripts/:id', route('删除视频口播记录失败',
     : res.status(404).json({ error: '口播记录不存在' });
 }));
 
+// Never reflect a malformed request body, JSON parser preview, or stack trace.
+app.use(((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof PrivacyError) return res.status(err.statusCode).json(privacyFailure(err));
+  if (err?.type === 'entity.parse.failed' || err?.type === 'entity.too.large') {
+    return res.status(err.status || 400).json({ error: '请求体格式或长度不符合要求。' });
+  }
+  if (req.path.startsWith('/api/')) return res.status(500).json(privacyFailure(err));
+  next(err);
+}) as express.ErrorRequestHandler);
+
 // --- Single-Process Production Frontend Hosting (dist/) ---
 if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
   app.use(
@@ -1221,29 +1333,35 @@ function autoImportPendingIncoming() {
     }
   } catch {}
 }
-setInterval(autoImportPendingIncoming, 3000);
-setInterval(checkSchedulerTick, 30000);
-setInterval(checkDailyHunterTick, 60000);
-setInterval(checkNightlyXSyncTick, 60000);
-setInterval(checkPlatformSyncTick, 60000);
-setInterval(checkCloudOpsSyncTick, 60000);
-setTimeout(autoImportPendingIncoming, 1000);
-setTimeout(checkSchedulerTick, 2000);
-setTimeout(checkDailyHunterTick, 3500);
-setTimeout(checkNightlyXSyncTick, 4500);
-setTimeout(checkCloudOpsSyncTick, 5500);
-setTimeout(checkPlatformSyncTick, 6500);
+if (!isolatedTest) {
+  setInterval(autoImportPendingIncoming, 3000);
+  setInterval(checkSchedulerTick, 30000);
+  setInterval(checkDailyHunterTick, 60000);
+  setInterval(checkNightlyXSyncTick, 60000);
+  setInterval(checkPlatformSyncTick, 60000);
+  setInterval(checkCloudOpsSyncTick, 60000);
+  setTimeout(autoImportPendingIncoming, 1000);
+  setTimeout(checkSchedulerTick, 2000);
+  setTimeout(checkDailyHunterTick, 3500);
+  setTimeout(checkNightlyXSyncTick, 4500);
+  setTimeout(checkCloudOpsSyncTick, 5500);
+  setTimeout(checkPlatformSyncTick, 6500);
+}
 
 const server = app.listen(PORT, '127.0.0.1', () => {
-  console.log(`🚀 内容工作台服务已启动 (Loopback Only): http://127.0.0.1:${PORT}${fs.existsSync(path.join(DIST_DIR, 'index.html')) ? ' [单进程前端托管已启用]' : ''}`);
-  if ((PORT === 3001 || process.env.MOBILE_PORT) && process.env.DISABLE_MOBILE_GATEWAY !== 'true') {
+  const address = server.address();
+  const boundPort = address && typeof address === 'object' ? address.port : PORT;
+  if (!isolatedTest) void recoverSplit().catch(()=>console.warn('请检查上次中断的麦田分流状态。'));
+  console.log(`🚀 内容工作台服务已启动 (Loopback Only): http://127.0.0.1:${boundPort}${fs.existsSync(path.join(DIST_DIR, 'index.html')) ? ' [单进程前端托管已启用]' : ''}`);
+  if (!isolatedTest && (PORT === 3001 || process.env.MOBILE_PORT) && process.env.DISABLE_MOBILE_GATEWAY !== 'true') {
     startMobileGatewayServer();
   }
 });
 
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
   process.on(sig, () => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
+    const stopped = stopForShutdown();
+    server.close(() => void stopped.finally(()=>process.exit(0)));
+    setTimeout(() => process.exit(0), 16000).unref();
   });
 }

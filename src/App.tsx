@@ -44,7 +44,7 @@ const SubNav: React.FC<{ active: string; activeBg: string; items: Array<[TabKey,
 );
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<TabKey>('today');
+  const [activeTab, setActiveTab] = useState<TabKey>(() => window.location.hash === '#maitian' ? 'maitian' : 'today');
   const [projectInitialPlatform, setProjectInitialPlatform] = useState<PlatformType>('x');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [matrixInitialPlatform, setMatrixInitialPlatform] = useState<MatrixPlatform>('wechatArticle');
@@ -130,7 +130,18 @@ export const App: React.FC = () => {
   };
 
   const handleSaveSettings = async (s: Partial<Settings>) => { setSettings(await api.updateSettings(s)); refreshKpi(); };
+  useEffect(() => {
+    const jump = () => { if (window.location.hash === '#maitian') { setSelectedProjectId(null); setActiveTab('maitian'); } };
+    window.addEventListener('hashchange', jump);
+    return () => window.removeEventListener('hashchange', jump);
+  }, []);
+  useEffect(() => {
+    if (activeTab === 'maitian' && location.hash !== '#maitian') history.replaceState(null, '', '#maitian');
+    if (activeTab !== 'maitian' && location.hash === '#maitian') history.replaceState(null, '', location.pathname + location.search);
+  }, [activeTab]);
+
   const handleTabChange = (tab: string, platform?: string) => {
+    if (tab === 'maitian') setSelectedProjectId(null);
     if (tab === 'projects' && platform) setProjectInitialPlatform(platform as PlatformType);
     else if (tab === 'matrix' && platform) setMatrixInitialPlatform(platform as MatrixPlatform);
     setActiveTab(tab as TabKey);

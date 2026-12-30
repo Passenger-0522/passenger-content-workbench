@@ -1,3 +1,5 @@
+import { uploadDone } from './upload-status.js';
+import { startVideo, waitForForm, beginBody, review } from './common.js';
 import { evaluate, setFiles, sleep, waitFor, insertText, focusEnd, typeLines, pressKey, click, byText, fire } from '../cdp.js';
 import { checkTitle } from './common.js';
 
@@ -6,7 +8,24 @@ const R = `(document.querySelector('wujie-app')?.shadowRoot || document)`;
 const VIDEO_INPUT = `(${R}.querySelector('input[type=file][accept^=video]') || [...${R}.querySelectorAll('input[type=file]')].find(i=>/video|mp4/i.test(i.accept||'')))`;
 const SHORT = `(${R}.querySelector('input[placeholder="填写短标题有机会获得更多流量"]') || ${R}.querySelector('input[placeholder*="短标题"], input[placeholder*="标题"]'))`;
 const EDITOR = `(${R}.querySelector('.input-editor') || ${R}.querySelector('[contenteditable="true"]'))`;
-const IMG = `[...${R}.querySelectorAll('input[type=file]')].find(i=>/image/.test(i.accept||''))`;
+
+// 视频号可能把网络定位直接放到作品上。只处理刚选好视频的新表单，
+// 不改账号设置，不代选其他地点，也不覆盖已经打开的旧草稿。
+async function avoidLocation(ctx) {
+  const T = ctx.tabId;
+  const display = `${R}.querySelector('.post-position-wrap .position-display-wrap')`;
+  const place = `(${R}.querySelector('.post-position-wrap .location-name')||${R}.querySelector('.post-position-wrap .position-display'))`;
+  if (ctx.p.location || !await evaluate(T, `!!(${place}?.getClientRects().length && ${place}.innerText.trim() && ${place}.innerText.trim()!=='不显示位置')`)) return;
+  const option = `[...${R}.querySelectorAll('.post-position-wrap .option-item')].find(e =>
+    e.getClientRects().length && e.innerText.trim()==='不显示位置')`;
+  const hidden = `${display}?.innerText?.trim()==='不显示位置'`;
+  await click(T, display);
+  if (await waitFor(T, `!!(${option})`, 5000, 160)) {
+    await evaluate(T, `(${option})?.click()`);
+    if (await waitFor(T, hidden, 2000, 160)) { ctx.log('作品位置已选不显示'); return; }
+  }
+  review(ctx, '请检查作品位置，平台可能已自动填入地点');
+}
 
 // 定时发表：选「定时」→ 点开日期框 → 日历里点日期（跨月翻页）→ 时、分两列各点一下
 async function schedule(ctx) {
@@ -43,76 +62,120 @@ export default {
 
   async fill(ctx) {
     const { tabId: T, p } = ctx;
-    await setFiles(T, VIDEO_INPUT, [ctx.video]);
-    ctx.log('视频开始上传');
-    if (!await waitFor(T, `!!${SHORT} && !!${EDITOR}`, 30000, 300)) throw new Error('上传后没有出现表单');
-    await sleep(600);
+    await startVideo(ctx, VIDEO_INPUT);
+    await waitForForm(ctx, `!!${SHORT} && !!${EDITOR}`);
 
-    await evaluate(T, `${SHORT}.focus()`);
+    await evaluate(T, `(()=>{const i=${SHORT};i.focus();i.select();return true})()`);
     await insertText(T, p.shortTitle);
-    await sleep(300);
     await checkTitle(ctx, `${SHORT}.value`, p.shortTitle, '短标题');
 
-    await focusEnd(T, EDITOR);
-    await typeLines(T, p.body);
+    if (await beginBody(ctx, EDITOR, p.body || '')) await typeLines(T, p.body || '');
     // 话题直接输入「#话题 」就会高亮，不用选联想
     if (p.topics && p.topics.length) {
       await pressKey(T, 'Enter');
-      for (const t of p.topics) { await insertText(T, '#' + t + ' '); await sleep(400); }
+      for (const t of p.topics) { await insertText(T, '#' + t + ' '); await sleep(120); }
       const got = await evaluate(T, `[...${EDITOR}.querySelectorAll('.topic, [class*=topic]')].map(e=>e.innerText.trim())`);
-      ctx.log(`话题：${got.join(' ')}`);
+      if (got.length < p.topics.length) review(ctx, '视频号话题需核对识别结果');
+      else ctx.log(`话题：${got.join(' ')}`);
     }
     ctx.log(`描述：${p.body.length} 字`);
+    await avoidLocation(ctx);
     if (ctx.schedule) await schedule(ctx);
-    ctx.note('封面要等视频上传完才能设置，传完会自动补上');
+    if (ctx.cover('3x4') || ctx.cover('4x3')) ctx.note('视频上传后自动补封面');
   },
 
-  uploadDone: `(()=>{const root=${R}; const t=(root.textContent||''); return !/取消上传|上传中|正在上传/.test(t) && (t.includes('重新上传') || t.includes('删除') || !!root.querySelector('.vertical-cover-wrap .edit-btn, .horizon-cover-wrap .edit-btn, video'))})()`,
+  uploadDone: uploadDone('channels'),
+  readBack: `[${SHORT}?.value,${EDITOR}?.innerText]`,
 
-  // 视频传完后：前台顺序设置个人主页卡片 3:4、分享卡片 4:3，记录已完成项避免重试时冲突
+  // 视频传完后：前台顺序设置个人主页卡片 3:4、分享卡片 4:3，严格限定在当前可见弹窗内传图与确认，避免 3:4 残留隐藏 input 导致 4:3 传空
   async afterUpload(ctx) {
     const T = ctx.tabId;
     ctx._doneCovers = ctx._doneCovers || new Set();
     await ctx.withFocus(async () => {
-      const VISIBLE_IMG = `[...${R}.querySelectorAll('input[type=file]')].filter(i=>/image|png|jpg|jpeg/i.test(i.accept||'')).at(-1)`;
+      // 优先找当前可见弹窗内部的 image input；避免命中已关闭的 3:4 弹窗残留 input
+      const ACTIVE_DIALOG = `(()=>{
+        const root = ${R};
+        const ds = [...root.querySelectorAll('.weui-desktop-dialog, [class*=cover-dialog], [class*=crop-dialog], [class*=dialog__wrp], [class*=modal]')].filter(d => {
+          const st = getComputedStyle(d);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = d.getBoundingClientRect();
+          return r.width > 200 && r.height > 150;
+        });
+        return ds.at(-1) || null;
+      })()`;
+
+      const VISIBLE_IMG = `(()=>{
+        const root = ${R};
+        const dlg = ${ACTIVE_DIALOG};
+        const pick = (scope) => [...scope.querySelectorAll('input[type=file]')].filter(i => {
+          if (!/image|png|jpg|jpeg/i.test(i.accept || '')) return false;
+          let p = i.parentElement;
+          while (p && p !== scope) {
+            const st = getComputedStyle(p);
+            if (st.display === 'none' || st.visibility === 'hidden') return false;
+            p = p.parentElement;
+          }
+          return true;
+        });
+        if (dlg) {
+          const inDlg = pick(dlg);
+          if (inDlg.length) return inDlg.at(-1);
+          const anyInDlg = [...dlg.querySelectorAll('input[type=file]')].filter(i => /image|png|jpg|jpeg/i.test(i.accept || ''));
+          if (anyInDlg.length) return anyInDlg.at(-1);
+        }
+        return null;
+      })()`;
+
       const VISIBLE_CONFIRM = `(()=>{
         const root = ${R};
-        const btns = [...root.querySelectorAll('button, a, .weui-desktop-btn, [role=button]')].filter(e => {
-          if (!e.getClientRects().length) return false;
+        const scope = ${ACTIVE_DIALOG}; if (!scope) return null;
+        const btns = [...scope.querySelectorAll('button, a, .weui-desktop-btn, [role=button]')].filter(e => {
+          const st = getComputedStyle(e);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = e.getBoundingClientRect();
+          if (r.width < 20 || r.height < 16) return false;
           if (e.disabled || /disabled/.test(e.className || '')) return false;
           const t = (e.innerText || e.textContent || '').trim();
           return /^(确认|确定|完成)$/.test(t);
         });
-        // 优先点弹窗内的主按钮
         return btns.find(b => /primary/.test(b.className || '')) || btns.at(-1) || null;
       })()`;
 
       const set = async (wrap, file, label, key) => {
         if (ctx._doneCovers.has(key)) return;
-        const editExpr = `${R}.querySelector('${wrap} .edit-btn') || ${R}.querySelector('${wrap} [class*=edit], ${wrap} .cover-edit')`;
-        await evaluate(T, `(()=>{const el=${editExpr}; if(el) el.scrollIntoView({block:'center'}); return !!el})()`);
-        await sleep(300);
-        let clicked = await click(T, editExpr);
-        if (!clicked) clicked = await fire(T, editExpr);
-        if (!clicked) throw new Error(`找不到${label}的「编辑」按钮`);
-        await sleep(1000);
-
-        // 分享卡片 4:3 点击后可能会先弹「使用此素材作为封面？」气泡，点「直接编辑」或「更换封面」进入真正裁剪弹窗
-        for (const bubbleTxt of ['直接编辑', '更换封面', '本地上传', '上传封面']) {
-          const hit = await click(T, byText(bubbleTxt, R)).catch(() => false);
-          if (hit) { await sleep(900); break; }
+        if (!await waitFor(T, `!(${ACTIVE_DIALOG})`, 3000, 150)) throw new Error('请先关闭原有封面弹窗，再只补封面');
+        const source = `(()=>{const el=${R}.querySelector('${wrap}');if(!el)return '';
+          const img=el.querySelector('img');return img?.currentSrc||img?.src||el.querySelector('[style*=background-image]')?.style.backgroundImage||''})()`;
+        const before = await evaluate(T, source);
+        const edit = `(${R}.querySelector('${wrap} .edit-btn') || ${R}.querySelector('${wrap} [class*=edit], ${wrap} .cover-edit'))`;
+        const opened = await evaluate(T, `(()=>{const e=${edit};
+          if(!e?.getClientRects().length || e.disabled || !e.innerText.includes('编辑'))return false;
+          e.scrollIntoView({block:'center',behavior:'instant'});e.click();return true})()`);
+        if (!opened) throw new Error(`找不到${label}的编辑按钮`);
+        const bubble = `(${byText('直接编辑', R)} || ${byText('更换封面', R)} || ${byText('上传封面', R)} || ${byText('本地上传', R)})`;
+        const step = await waitFor(T, `(${VISIBLE_IMG})?'input':(${bubble})?'bubble':false`, 7000, 160);
+        if (!step) throw new Error(`${label}编辑框没有打开`);
+        if (step === 'bubble') {
+          // Mouse movement can dismiss this popover. Click its own control in
+          // place, never the adjacent “使用素材” or the main publish button.
+          const clicked = await evaluate(T, `(()=>{const e=${bubble};
+            if (!e?.getClientRects().length || !/^(直接编辑|更换封面|上传封面|本地上传)$/.test(e.innerText.trim())) return false;
+            e.click();return true})()`);
+          if (!clicked) throw new Error(`${label}编辑入口已变化，请在原页检查`);
         }
-
-        if (!await waitFor(T, `!!${VISIBLE_IMG}`, 15000, 350)) throw new Error(`${label}编辑框没有打开`);
-        await sleep(700);
+        if (!await waitFor(T, `!!(${VISIBLE_IMG})`, 8000, 160)) throw new Error(`${label}编辑框没有打开`);
         await setFiles(T, VISIBLE_IMG, [file]);
-
-        // 等待图片加载完成且「确认/确定」主按钮可点击
-        if (!await waitFor(T, `!!${VISIBLE_CONFIRM}`, 18000, 400)) throw new Error(`${label}编辑框里找不到可用的「确认」按钮`);
-        await sleep(1200);
-        const okClick = (await click(T, VISIBLE_CONFIRM)) || (await fire(T, VISIBLE_CONFIRM));
-        if (!okClick) throw new Error(`${label}点击「确认」失败`);
-        await sleep(2200);
+        const next = byText('下一步', ACTIVE_DIALOG);
+        await sleep(250);
+        if (await waitFor(T, `!!(${next})||!!(${VISIBLE_CONFIRM})`, 7500, 180)) {
+          if (await evaluate(T, `!!(${next})`)) await click(T, next);
+        }
+        const ready = `!!(${VISIBLE_CONFIRM}) && !/上传中|正在上传|正在处理/.test((${ACTIVE_DIALOG})?.innerText||'')`;
+        if (!await waitFor(T, ready, 12000, 160) || !await click(T, VISIBLE_CONFIRM)) throw new Error(`${label}找不到可用的确认按钮`);
+        if (!await waitFor(T, `!(${ACTIVE_DIALOG})&&!!${source}&&${source}!==${JSON.stringify(before)}`, 10000, 180)) {
+          throw new Error(`${label}未回读到新封面，请保留原页`);
+        }
+        ctx.coverDone?.(key);
         ctx._doneCovers.add(key);
         ctx.log(`${label}：已设置`);
       };

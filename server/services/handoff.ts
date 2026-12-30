@@ -66,7 +66,7 @@ export function inspectImageDimensions(filePath: string): { width: number; heigh
       }
       if (!sawIend || width <= 0 || height <= 0 || idatChunks.length === 0) return { width: 0, height: 0, valid: false };
       try {
-        const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+        const inflated = zlib.inflateSync(Buffer.concat(idatChunks), { maxOutputLength: 128 * 1024 * 1024 });
         if (inflated.length === 0) return { width: 0, height: 0, valid: false };
       } catch {
         return { width: 0, height: 0, valid: false };

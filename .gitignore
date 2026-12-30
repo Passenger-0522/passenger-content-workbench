@@ -18,6 +18,11 @@ dist-ssr/
 .env.*
 !.env.example
 
+# Local-only privacy dictionary, atomic writes, and metadata-only audit trail
+/config/redaction-rules.local.json
+/config/redaction-rules.local.json.*
+/data/redaction-audit.jsonl
+
 # Editor / OS
 .DS_Store
 .vscode/
@@ -39,6 +44,10 @@ data/maitian-chrome-profile/
 data/maitian-bundles/
 data/maitian_analytics.json
 data/maitian_proxy_config.json
+data/maitian-progress.json
+data/maitian-progress.json.*
+data/maitian-route.lock
+data/maitian-releases/
 
 # Local secrets, runtime state, logs & user media
 data/mobile_gateway_state.json
@@ -77,3 +86,63 @@ projects/
 
 # Scratch scripts with local credentials
 scripts/test-everos-mcp.py
+
+# Keep untracked runtime material off Git. Already versioned files are
+# deliberately left alone and protected by the scoped outbound check.
+/data/
+/backups/
+/posts/
+/inbox/
+/research/
+/kpi/
+/config/*.local.*
+/config/*credential*
+/config/*secret*
+/config/*token*
+/config/*cookie*
+/config/*session*
+/config/*account*
+/playwright/.auth/
+**/chrome-profile/
+**/user-data-dir/
+**/browser-profile/
+**/session-storage/
+**/Local Storage/
+**/Session Storage/
+**/Network/Cookies*
+**/Cookies*
+**/Login Data*
+**/Local State
+**/storageState*.json
+**/storage-state*.json
+**/auth*.json
+**/credentials*.json
+**/cookies*.json
+**/sessions*.json
+**/tokens*.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.sqlite*
+**/*.db
+**/*.har
+**/*.webm
+**/*.m4v
+**/*.m4a
+**/*.avi
+**/*.flv
+**/*.mts
+**/*.m3u8
+**/*.heic
+**/*.aiff
+**/*.flac
+**/*.srt
+**/*.vtt
+**/*.srt.json
+**/发布素材.md
+**/publish.json
+**/封面/
+**/maitian-releases/
+**/maitian-bundles/
+**/maitian-chrome-profile/

@@ -5,8 +5,11 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
+    fs: {
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/redaction-rules.local.json*', '**/data/**', '**/backups/**'],
+    },
     watch: {
-      ignored: ['**/data/**', '**/backups/**'],
+      ignored: ['**/data/**', '**/backups/**', '**/redaction-rules.local.json*'],
     },
     proxy: {
       '/api': {

@@ -1,3 +1,5 @@
+import { uploadDone } from './upload-status.js';
+import { startVideo, waitForForm, beginBody, review } from './common.js';
 import { evaluate, setFiles, sleep, waitFor, insertText, pressKey, typeLines, focusSelectAll, setValue } from '../cdp.js';
 import { checkTitle } from './common.js';
 
@@ -46,23 +48,8 @@ export default {
 
   async fill(ctx) {
     const { tabId: T, p } = ctx;
-    await sleep(1000);
-    await setFiles(T, VIDEO_INPUT, [ctx.video]);
-    ctx.log('视频开始上传（默认私享）');
-    let formReady = await waitFor(T, `document.querySelectorAll('#textbox[contenteditable]').length>=2`, 18000, 400);
-    if (!formReady) {
-      const stillPicker = await evaluate(T, `!!${VIDEO_INPUT}`).catch(() => false);
-      if (stillPicker) {
-        ctx.note('详细信息表单未弹出，切前台重试一次文件注入');
-        await ctx.withFocus(async () => {
-          await setFiles(T, VIDEO_INPUT, [ctx.video]).catch(() => {});
-          await sleep(1000);
-        });
-      }
-      formReady = await waitFor(T, `document.querySelectorAll('#textbox[contenteditable]').length>=2`, 45000, 500);
-    }
-    if (!formReady) throw new Error('上传后没有出现详细信息表单');
-    await sleep(900);
+    await startVideo(ctx, VIDEO_INPUT);
+    await waitForForm(ctx, `document.querySelectorAll('#textbox[contenteditable]').length>=2`, 63000);
 
     await focusSelectAll(T, BOX(0));
     await insertText(T, p.title);
@@ -99,7 +86,8 @@ export default {
   },
 
   // 上传对话框被关掉时（第 4 期 2026-11-13），对话框里的进度条没了，改看右下角的上传进度浮窗，否则会一直等 4 小时
-  uploadDone: `(()=>{const p=document.querySelector('ytcp-video-upload-progress'); const t=(p&&p.offsetParent?p.innerText:'')||((document.querySelector('ytcp-multi-progress-monitor')||{}).innerText||''); return /上传完毕|已上传|Upload complete|处理|Processing|检查完毕|Checks complete|Checks found no issues|未发现任何问题/.test(t) && !/正在上传|Uploading/.test(t)})()`,
+  uploadDone: uploadDone('youtube'),
+  readBack: `[${BOX(0)}?.innerText,${BOX(1)}?.innerText]`,
 
   // 发布后回传链接：Studio 内容列表，同名的跳过草稿
   links: {

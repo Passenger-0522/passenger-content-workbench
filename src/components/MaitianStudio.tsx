@@ -1,11 +1,14 @@
 import { PageHeader } from './ui/PageHeader';
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { defaultVideoChannels, type MaitianAction, channels, domestic, names, platformDraft, videoRequired, matchesProjectExport, type Channel, type AutoFillJobSnapshot } from '../maitian';
+import { MaitianProgress, MaitianReceipts } from './MaitianProgress';
+import { MaitianPreview } from './MaitianPreview';
 import { Sparkles, Send, Copy, Check, CheckCircle2, AlertTriangle, AlertCircle, Info, Clock, Layers, RefreshCw, ExternalLink, ChevronDown, ChevronUp, FileText, Hash, Calendar, ArrowUpRight, TrendingUp, Eye, Video, Image as ImageIcon, Zap, Target, Search, Trash2 } from 'lucide-react';
 import type {
   ContentProject, PlatformType, MaitianPlatformId, MaitianRuntimeStatus, MaitianLoginStatesResponse,
   MaitianBundleSummary, MaitianOpenPublishResult, MaitianAnalyticsPayload, MaitianPostMetricEntry,
 } from '../types';
-import { api } from '../api';
+import { api, checkedTexts, localJson as maitianReq } from '../api';
 import { useToast } from './ToastProvider';
 
 export interface MaitianStudioProps {
@@ -16,15 +19,13 @@ interface SinglePostRes {
   success: boolean; cdpRunning: boolean; platform: string | null; loginRequired?: boolean; loginUrl?: string;
   metric: MaitianPostMetricEntry | null; postMetrics?: MaitianPostMetricEntry[]; updatedAt?: string | null; error?: string;
 }
-interface AutoFillPlatformState {
-  id: string; name: string; status: string;
-  logs: Array<{ kind: 'ok' | 'info' | 'err'; msg: string; ts: number }>;
-  tabId: string | null;
-}
-interface AutoFillJobSnapshot {
-  jobId: string; bundleDir: string; name: string; cdpPort: number;
-  running: boolean; startedAt: string; finishedAt?: string; error?: string;
-  states: AutoFillPlatformState[];
+const usual = channels.filter(id => id !== 'youtube');
+function savedPlatforms(): Channel[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem('workbench.maitian.targets') || 'null');
+    if (Array.isArray(saved)) return channels.filter(id => saved.includes(id));
+  } catch {}
+  return usual;
 }
 type MaitianProxyMode = 'bypass_domestic' | 'custom_domestic_proxy' | 'system_default';
 interface MaitianProxyConfig { mode: MaitianProxyMode; domesticProxy: string; updatedAt?: string; }
@@ -47,24 +48,9 @@ const PLATFORMS: Array<PlatformMeta & { id: MaitianPlatformId }> = [
 ];
 const GZH_META: PlatformMeta = { id: 'gzh', label: '微信公众号', shortLabel: '公众号', region: 'domestic', accent: 'platform-label' };
 const WB_NAMES: Record<PlatformType, string> = { x: 'X / Twitter', xiaohongshu: '小红书', gzh: '公众号', douyin: '抖音', channels: '视频号' };
-const DEF_EXT = '/Users/liangxiaoling/Downloads/个人内容工作台/extensions/maitian-publisher';
+const DEF_EXT = '~/Downloads/个人内容工作台/extensions/maitian-publisher';
 const DEF_OBS = '/Applications/个人数据库';
-const DEF_POSTS = '/Users/liangxiaoling/Downloads/个人内容工作台/posts';
-
-let cachedToken = '';
-async function maitianReq<T>(path: string, method: 'POST' | 'DELETE', body: unknown): Promise<T> {
-  const getTok = async () => {
-    if (cachedToken) return cachedToken;
-    const r = await window.fetch('/api/auth/token').catch(() => null);
-    return (cachedToken = (r?.ok ? (await r.json().catch(() => ({}))).token : '') || '');
-  };
-  const send = (tok: string) => window.fetch(path, { method, headers: { 'Content-Type': 'application/json', ...(tok ? { 'x-workbench-token': tok } : {}) }, body: JSON.stringify(body) });
-  let res = await send(await getTok());
-  if (res.status === 401 && cachedToken) { cachedToken = ''; res = await send(await getTok()); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || data?.message || `请求失败 (HTTP ${res.status})`);
-  return data as T;
-}
+const DEF_POSTS = '~/Downloads/个人内容工作台/posts';
 
 const normPlat = (k: string) => { const r = (k || '').toLowerCase(); return r === 'wechat' || r === 'mp' || r === 'gzh' ? 'gzh' : r === 'xiaohongshu' ? 'xhs' : r === 'twitter' ? 'x' : r; };
 const getPlatMeta = (k: string): PlatformMeta | undefined => { const n = normPlat(k); return n === 'gzh' ? GZH_META : PLATFORMS.find(p => p.id === n); };
@@ -110,7 +96,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   const { showToast } = useToast();
   const [fallbackProjects, setFallbackProjects] = useState<ContentProject[]>([]);
   const safeProjects = useMemo(() => (projects?.length ? projects : fallbackProjects), [projects, fallbackProjects]);
-  const [activeTab, setActiveTab] = useState<'all' | 'compile' | 'bundles' | 'analytics'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'compile' | 'bundles' | 'analytics'>('compile');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [status, setStatus] = useState<MaitianRuntimeStatus | null>(null);
@@ -123,17 +109,46 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   const [checkingIp, setCheckingIp] = useState(false);
   const [ipCheck, setIpCheck] = useState<MaitianExitIpCheckResult | null>(null);
 
-  const [selectedProjectId, setSelectedProjectId] = useState(initialProjectId || projects?.[0]?.id || '');
+  const [choice, setChoice] = useState(initialProjectId ? 'p:' + initialProjectId : '');
+  const [filter, setFilter] = useState('');
+  const [codeSync,setCodeSync]=useState<{operation:string;message?:string}>();
+  useEffect(()=>{
+    let mounted=true;
+    // This request is independent of login, uploading and creator sites.
+    maitianReq<{operation:string;message?:string}>('/api/maitian/repository/sync','POST',{})
+      .then(res=>{if(mounted)setCodeSync(res);})
+      .catch(()=>{if(mounted)setCodeSync({operation:'offline',message:'暂时未能核对 GitHub，分发不受影响。'});});
+    return ()=>{mounted=false;};
+  },[]);
+  const [compiledKey, setCompiledKey] = useState('');
+  const [preview, setPreview] = useState(false);
+  const scrollToDetails = (target: string) => {
+    requestAnimationFrame(() => {
+      const region = document.querySelector('[aria-label="' + target + '"]');
+      if (region && region.getBoundingClientRect().top > window.innerHeight * 0.66) {
+        region.scrollIntoView({ block: 'start', behavior: 'instant' });
+      }
+    });
+  };
+  const [aiVideo, setAiVideo] = useState(false);
+  const [includeX, setIncludeX] = useState(false);
+  useEffect(()=>{setAiVideo(false);setIncludeX(false);},[choice]);
+  const [checkNetwork, setCheckNetwork] = useState(true);
+  const [problem, setProblem] = useState('');
+  const [pollFailed, setPollFailed] = useState(false);
+  const lock = useRef(false);
+  const poll = useRef(0);
   const [cfg, setCfg] = useState({ schedule: '', episode: '', tags: '' });
-  const [selectedPlatforms, setSelectedPlatforms] = useState<MaitianPlatformId[]>(PLATFORMS.map(p => p.id));
+  const [preferred, setPreferred] = useState<Channel[]>(savedPlatforms);
   const [exporting, setExporting] = useState(false);
+  const [blockedExport, setBlockedExport] = useState('');
   const [latestExport, setLatestExport] = useState<MaitianBundleSummary | null>(null);
   const [showJson, setShowJson] = useState(false);
   const [openingTabs, setOpeningTabs] = useState(false);
   const [lastOpenRes, setLastOpenRes] = useState<MaitianOpenPublishResult | null>(null);
   const [autoFillJob, setAutoFillJob] = useState<AutoFillJobSnapshot | null>(null);
   const [startingAutoFill, setStartingAutoFill] = useState(false);
-  const [xGuideOpen, setXGuideOpen] = useState(true);
+  const [xGuideOpen, setXGuideOpen] = useState(false);
 
   const [bundles, setBundles] = useState<MaitianBundleSummary[]>([]);
   const [openingDir, setOpeningDir] = useState<string | null>(null);
@@ -148,6 +163,10 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
 
   const copyText = useCallback(async (text: string, key: string, msg = '已复制到剪贴板') => {
     if (!text) return;
+    if (key === 'copy-json' || key.startsWith('m-')) {
+      try { [text] = await checkedTexts([text]); }
+      catch (error: any) { showToast(error.message, 'error'); return; }
+    }
     try { await navigator.clipboard.writeText(text); } catch {
       const ta = Object.assign(document.createElement('textarea'), { value: text });
       ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
@@ -168,7 +187,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
     try {
       if (!silent) setLoading(l => ({ ...l, bundles: true }));
       setBundles((await api.getMaitianBundles()).map(normBundle));
-    } catch {} finally { if (!silent) setLoading(l => ({ ...l, bundles: false })); }
+    } catch { setProblem('没能读取本机工程包，请刷新重试。'); } finally { if (!silent) setLoading(l => ({ ...l, bundles: false })); }
   }, []);
 
   const loadAnalytics = useCallback(async (silent = false) => {
@@ -181,12 +200,13 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   }, []);
 
   const loadAutoFillJob = useCallback(async () => {
+    const ticket = ++poll.current;
     try {
-      const r = await window.fetch('/api/maitian/publish/job');
-      if (!r.ok) return;
+      const r = await window.fetch('/api/maitian/publish/job', { cache: 'no-store', signal: AbortSignal.timeout(6000) });
+      if (!r.ok) throw new Error();
       const data = await r.json();
-      setAutoFillJob(data?.job || null);
-    } catch {}
+      if (ticket === poll.current) { setPollFailed(false); setAutoFillJob(data?.job || null); }
+    } catch { if (ticket === poll.current) setPollFailed(true); }
   }, []);
 
   const loadProxyConfig = useCallback(async () => {
@@ -199,37 +219,127 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   }, []);
 
   useEffect(() => {
-    loadStatus(); loadBundles(); loadAnalytics(); loadAutoFillJob(); loadProxyConfig();
+    loadStatus(); loadBundles(); loadAutoFillJob(); loadProxyConfig();
     if (!projects?.length) api.getProjects().then(l => Array.isArray(l) && setFallbackProjects(l)).catch(() => {});
-  }, [loadStatus, loadBundles, loadAnalytics, loadAutoFillJob, loadProxyConfig]);
+  }, [loadStatus, loadBundles, loadAutoFillJob, loadProxyConfig]);
 
   useEffect(() => {
-    if (!autoFillJob?.running) return;
-    const timer = window.setInterval(() => { loadAutoFillJob(); }, 1200);
-    return () => window.clearInterval(timer);
-  }, [autoFillJob?.running, loadAutoFillJob]);
+    if (activeTab === 'analytics' || activeTab === 'all') void loadAnalytics();
+  }, [activeTab, loadAnalytics]);
 
-  useEffect(() => { if (initialProjectId) setSelectedProjectId(initialProjectId); }, [initialProjectId]);
   useEffect(() => {
-    if (safeProjects.length && (!selectedProjectId || !safeProjects.some(p => p.id === selectedProjectId))) {
-      setSelectedProjectId(initialProjectId && safeProjects.some(p => p.id === initialProjectId) ? initialProjectId : safeProjects[0].id);
+    if (!autoFillJob?.running && !pollFailed) {
+      // A spoken handoff may start while this tab is already open.
+      const pollVisible=()=>{if(!document.hidden && !lock.current)void loadAutoFillJob();};
+      const idle=window.setInterval(pollVisible,6500);
+      window.addEventListener('focus',pollVisible);
+      return ()=>{window.clearInterval(idle);window.removeEventListener('focus',pollVisible);};
     }
-  }, [safeProjects, selectedProjectId, initialProjectId]);
+    let cancelled = false, timer = 0;
+    const tick = async () => {
+      await loadAutoFillJob();
+      if (!cancelled) timer = window.setTimeout(tick, document.hidden || pollFailed ? 3300 : 800);
+    };
+    timer = window.setTimeout(tick, 500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [autoFillJob?.running, pollFailed, loadAutoFillJob]);
 
-  const selectedProject = useMemo(() => safeProjects.find(p => p.id === selectedProjectId) || null, [safeProjects, selectedProjectId]);
+  useEffect(() => {
+    const resume = () => { if (!document.hidden) { void loadAutoFillJob(); void loadBundles(true); } };
+    document.addEventListener('visibilitychange', resume);
+    return () => document.removeEventListener('visibilitychange', resume);
+  }, [loadAutoFillJob, loadBundles]);
+
+  useEffect(() => { if (initialProjectId) setChoice('p:' + initialProjectId); }, [initialProjectId]);
+  useEffect(() => {
+    if (choice || loading.bundles) return;
+    const latest = bundles.find(b => autoFillJob?.running && b.bundleDir === autoFillJob.bundleDir) || bundles[0];
+    if (latest) setChoice('b:' + latest.bundleDir);
+    else if (safeProjects.length) setChoice('p:' + safeProjects[0].id);
+  }, [loading.bundles, safeProjects, choice, bundles, autoFillJob?.running]);
+
+  const sourceBundle = choice.startsWith('b:') ? bundles.find(b => b.bundleDir === choice.slice(2)) : null;
+  const selectedProjectId = choice.startsWith('p:') ? choice.slice(2) : '';
+  const [currentVersion, setCurrentVersion] = useState<ContentProject | null>(null);
+  const [binding, setBinding] = useState(false);
+  const [reading, setReading] = useState(false);
+  const listedProject = safeProjects.find(p => p.id === selectedProjectId);
+  const selectedProject = currentVersion && currentVersion.id === selectedProjectId &&
+    (!listedProject || currentVersion.updatedAt >= listedProject.updatedAt) ? currentVersion : listedProject;
+  useEffect(() => {
+    if (!selectedProjectId) { setReading(false); return; }
+    let live = true;
+    setReading(true);
+    api.getProject(selectedProjectId).then(p => {
+      if (live) setCurrentVersion(p);
+    }).catch(() => { if (live) setProblem('未能刷新项目，请检查本机服务后重试。'); })
+      .finally(() => { if (live) setReading(false); });
+    return () => { live = false; };
+  }, [selectedProjectId]);
   const selectedVariants = selectedProject?.variants || [];
-  const activeBundle = useMemo(() => (!selectedProjectId ? null : (latestExport?.projectId === selectedProjectId ? latestExport : null) || bundles.find(b => b.projectId === selectedProjectId) || null), [selectedProjectId, latestExport, bundles]);
-  const masterLen = useMemo(() => {
-    const revs = selectedProject?.masterDraft?.revisions || [];
-    return ((revs.find(r => r.rev === selectedProject?.masterDraft?.currentRev) || revs[revs.length - 1])?.content || '').length;
-  }, [selectedProject]);
-  const coverCount = selectedVariants.reduce((s, v) => s + (v.covers?.length || 0), 0);
-  const hasVideo = Boolean(selectedProject?.baseVideo?.path || selectedProject?.baseVideo?.url || selectedVariants.some(v => v.videoPath || v.videoUrl));
+  const hasVideo = sourceBundle ? sourceBundle.hasVideo || Object.values<any>(sourceBundle.publishJson?.platforms || {}).some(p => p?.video)
+    : Boolean(selectedProject?.baseVideo?.path || selectedProject?.baseVideo?.url || selectedVariants.some(v => v.videoPath || v.videoUrl));
+  const available = channels.filter(id => {
+    if (!sourceBundle) return Boolean(selectedProject) && (hasVideo || !videoRequired(id));
+    const p = platformDraft(sourceBundle.publishJson, id);
+    return p && !p.skip && (!videoRequired(id) || p.video || sourceBundle.publishJson?.video);
+  });
+  const selectedPlatforms = available.filter(id => preferred.includes(id));
+  const directTargets = selectedPlatforms.filter(id=>defaultVideoChannels.includes(id) || (id==='x' && (includeX || selectedPlatforms.length===1)));
+  const exportKey = JSON.stringify([selectedProjectId, selectedProject?.updatedAt, selectedPlatforms, cfg]);
+  const requestedTags = cfg.tags.split(/[,，]/).map(t => t.trim().replace(/^#/, '')).filter(Boolean);
+  const existingExport = selectedProject && bundles.find(b => b.validation.valid &&
+    b.bundleDir.split('/').pop() === selectedProject.id &&
+    matchesProjectExport(b.publishJson, selectedProject, selectedPlatforms, fmtIso(cfg.schedule), cfg.episode, requestedTags));
+  const activeBundle = sourceBundle || existingExport || (exportKey === compiledKey ? latestExport : null);
+  const previewVersion = useRef('');
+  useEffect(() => {
+    if (!preview || !activeBundle) return;
+    if (previewVersion.current && previewVersion.current !== activeBundle.updatedAt) {
+      setPreview(false);
+      setProblem('素材已更新，请打开最新预览。');
+      setCompiledKey('');
+    }
+  }, [preview, activeBundle?.updatedAt]);
+  const busy = startingAutoFill || exporting || binding || reading || !!autoFillJob?.running;
+  const bindFile = async (file?: File) => {
+    if (!file || hasVideo || busy || lock.current || (!sourceBundle && !selectedProject)) return;
+    setProblem(''); lock.current = true; setBinding(true);
+    try {
+      const result = await api.uploadVideo(file, sourceBundle || undefined);
+      if (sourceBundle) {
+        await loadBundles(true);
+      } else {
+        const fresh = await api.getProject(selectedProjectId);
+        if (fresh.updatedAt !== selectedProject?.updatedAt || fresh.baseVideo?.url || fresh.baseVideo?.path) {
+          setCurrentVersion(fresh);
+          throw new Error('项目已更新，保留了原有的成片设置。');
+        }
+        const baseVideo = { id: result.assetId, url: result.url, path: result.path, name: result.filename };
+        setCurrentVersion(await api.updateProject(selectedProjectId, { baseVideo }));
+        onRefreshProjects?.();
+      }
+      setPreview(false); setCompiledKey('');
+      showToast('成片已关联，可以直接预览或填表', 'success');
+    } catch (e: any) { setProblem(e.message || '成片没能保存，请检查文件。'); }
+    finally { setBinding(false); lock.current = false; }
+  };
+  const pick = (ids: Channel[]) => {
+    setPreferred(ids);
+    try { localStorage.setItem('workbench.maitian.targets', JSON.stringify(ids)); } catch {}
+  };
+  const choose = (value: string) => {
+    setChoice(value); setFilter(''); setPreview(false); setLastOpenRes(null); setProblem('');
+    setBlockedExport(''); setCfg({ schedule: '', episode: '', tags: '' });
+  };
+  const matches = (title: string) => (title || '').toLowerCase().includes(filter.trim().toLowerCase());
+  const findBundles = bundles.filter(b => matches(b.projectTitle));
+  const findProjects = safeProjects.filter(p => matches(p.title));
 
   const launchChrome = async (opts: { openLoginTabs?: boolean; urls?: string[] }, toastMsg: string) => {
     try {
       setLaunching(opts.openLoginTabs ? 'login' : 'chrome');
-      const raw: any = await api.launchMaitianChrome(opts);
+      const raw: any = await api.launchMaitianChrome({ ...opts, loginPlatforms: opts.openLoginTabs ? selectedPlatforms : undefined });
       if (typeof raw?.cdpRunning === 'boolean') setStatus(raw); else if (raw?.status) setStatus(raw.status); else await loadStatus(true);
       showToast(toastMsg, 'success');
     } catch (err: any) { showToast(err?.message || '启动专用 Chrome 失败', 'error'); }
@@ -261,9 +371,10 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
     try {
       setCheckingIp(true);
       const r = await window.fetch('/api/maitian/chrome/ip-check');
+      if (!r.ok) throw new Error('未能检测专用浏览器出口，请检查麦田浏览器是否在线。');
       const data = (await r.json()) as MaitianExitIpCheckResult;
       setIpCheck(data);
-      showToast(data.verdict === 'ok_split' ? '国内四平台出口已确认为中国 IP！' : data.summary || '出口 IP 检测完成', data.verdict === 'ok_split' ? 'success' : 'warning');
+      showToast(data.summary || '出口 IP 检测完成', data.verdict === 'ok_split' ? 'success' : 'warning');
     } catch (err: any) {
       showToast(err?.message || '出口 IP 实测失败', 'error');
     } finally {
@@ -274,56 +385,95 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   const handleCheckLogins = async () => {
     try {
       setCheckingLogins(true);
-      const res = await api.getMaitianChromeLogins();
+      const res = await api.getMaitianChromeLogins(undefined, selectedPlatforms);
       setLoginCheck(res);
       if (!res.cdpRunning) return showToast('专用 Chrome (CDP 9333) 未启动，请先点击左侧按钮启动浏览器', 'warning');
-      const cnt = PLATFORMS.filter(p => res.states?.[p.id]?.loggedIn || (p.id === 'xhs' && res.states?.xiaohongshu?.loggedIn)).length;
-      showToast(`登录态检测完成：${cnt}/${PLATFORMS.length} 个平台已登录`, 'info');
+      const cnt = selectedPlatforms.filter(id => res.states?.[id]?.loggedIn).length;
+      showToast(`已确认 ${cnt}/${selectedPlatforms.length} 个平台的登录状态`, 'info');
     } catch (err: any) { showToast(err?.message || '检测平台登录态失败', 'error'); }
     finally { setCheckingLogins(false); }
   };
 
-  const handleExportBundle = async () => {
-    if (!selectedProjectId) return showToast('请先选择一个内容项目', 'warning');
-    if (!selectedPlatforms.length) return showToast('请至少勾选一个目标发布平台', 'warning');
+  const prepare = async () => {
+    if (activeBundle) return activeBundle;
+    if (!selectedProject || !selectedPlatforms.length) throw new Error('请选择项目和平台。');
+    if (!selectedProjectId) throw new Error('找不到该工程包，请刷新列表。');
     const ep = cfg.episode.trim() ? Number(cfg.episode.trim()) : undefined;
-    if (ep !== undefined && (!Number.isFinite(ep) || ep < 0)) return showToast('期数序号请输入有效的非负数字', 'warning');
-    const requiredTags = cfg.tags.split(/[,，]/).map(t => t.trim().replace(/^#/, '')).filter(Boolean);
+    if (ep !== undefined && (!Number.isSafeInteger(ep) || ep < 1)) throw new Error('请输入正整数期数。');
+    const requiredTags = requestedTags;
     try {
       setExporting(true);
-      const raw: any = await api.exportMaitianBundle({ projectId: selectedProjectId, schedule: fmtIso(cfg.schedule), episode: ep, requiredTags: requiredTags.length ? requiredTags : undefined, platforms: selectedPlatforms });
-      const exported = normBundle(raw?.bundle || raw);
-      setLatestExport(exported); setLastOpenRes(null); await loadBundles(true);
-      showToast(exported.validation.errors.length ? `工程包已生成，但发现 ${exported.validation.errors.length} 项合规阻断项，请核查下方标红提示` : '麦田工程包 (publish.json + 发布素材.md) 编译成功', exported.validation.errors.length ? 'warning' : 'success');
-    } catch (err: any) { showToast(err?.message || '编译麦田工程包失败', 'error'); }
-    finally { setExporting(false); }
+      const raw: any = await api.exportMaitianBundle({
+        projectId: selectedProjectId, expectedUpdatedAt: selectedProject.updatedAt, schedule: fmtIso(cfg.schedule),
+        episode: ep, requiredTags, platforms: selectedPlatforms, redactionConfirmed: blockedExport === exportKey,
+      });
+      setBlockedExport('');
+      const result = normBundle(raw?.bundle || raw);
+      setCompiledKey(exportKey); setLatestExport(result); setLastOpenRes(null);
+      setBundles(list => [result, ...list.filter(b => b.bundleDir !== result.bundleDir)]);
+      return result;
+    } catch (e: any) {
+      setBlockedExport(e?.code === 'REDACTION_BLOCKED' ? exportKey : '');
+      throw e;
+    } finally { setExporting(false); }
   };
 
-  const handleStartAutoFill = async (targetDir?: string, plats?: string[], mergeRetry = false) => {
-    const bundleDir = targetDir || activeBundle?.bundleDir;
-    if (!bundleDir) return showToast('请先点击「编译生成麦田工程包」生成 publish.json 后再一键分发', 'warning');
-    const platformsToRun = plats?.length ? plats : selectedPlatforms;
-    if (!platformsToRun.length) return showToast('请至少勾选一个目标平台', 'warning');
+  const showPreview = async () => {
+    if (lock.current) return;
+    if (preview && activeBundle) return setPreview(false);
+    lock.current = true;
+    setProblem('');
     try {
-      setStartingAutoFill(true);
-      const res = await maitianReq<{ success: boolean; job: AutoFillJobSnapshot }>('/api/maitian/publish/autofill', 'POST', {
-        bundleDir, platforms: platformsToRun, mergeRetry,
-      });
-      setAutoFillJob(res.job);
-      await loadStatus(true);
-      showToast(mergeRetry ? `已开始重试 ${platformsToRun.join(' / ')}` : `已并发启动 ${platformsToRun.length} 个平台自动上传与填表`, 'success');
-    } catch (err: any) {
-      showToast(err?.message || '启动一键自动填表失败', 'error');
-    } finally {
-      setStartingAutoFill(false);
+      const result = await prepare();
+      previewVersion.current = result.updatedAt;
+      setPreview(true);
+      scrollToDetails('各平台文案和封面');
     }
+    catch (e: any) { setProblem(e?.message || '准备文案失败'); }
+    finally { lock.current = false; }
+  };
+
+  const handleStartAutoFill = async (targetDir?: string, plats?: string[], mergeRetry = false, force = false, action:MaitianAction='fill') => {
+    const toRun = plats ?? selectedPlatforms;
+    if (lock.current || busy || !toRun.length) return;
+    lock.current = true; setStartingAutoFill(true); setProblem(''); ++poll.current;
+    try {
+      if (!targetDir && selectedProject) {
+        const current = await api.getProject(selectedProject.id);
+        if (current.updatedAt !== selectedProject.updatedAt) {
+          setCurrentVersion(current); setPreview(false); setCompiledKey('');
+          throw new Error('刚刚收到项目的新版本，请检查最新文案后开始。');
+        }
+      }
+      const bundle = targetDir ? bundles.find(b => b.bundleDir === targetDir) : await prepare();
+      if (!bundle && !mergeRetry) throw new Error('请刷新工程包后重试。');
+      const endpoint = action==='fill' ? 'autofill' : 'release';
+      const res = await maitianReq<{ success: boolean; job: AutoFillJobSnapshot }>('/api/maitian/publish/'+endpoint, 'POST', action!=='fill' ? {
+        bundleDir:bundle?.bundleDir, platforms:toRun, expectedVersion:bundle?.updatedAt,action,
+        ai: action==='publish' && (targetDir ? autoFillJob?.ai : aiVideo),
+      } : {
+        bundleDir: targetDir || bundle?.bundleDir, platforms: toRun, mergeRetry, force, checkNetwork,
+        expectedVersion: mergeRetry ? undefined : bundle?.updatedAt,
+        previousJobId: mergeRetry ? autoFillJob?.jobId : undefined,
+      });
+      ++poll.current; setAutoFillJob(res.job);
+      setActiveTab('compile'); setPollFailed(false);
+      if (targetDir && !mergeRetry) choose('b:' + targetDir);
+      scrollToDetails('分发进度');
+      if (res.job.reused) showToast('沿用已有进度，没有重复上传', 'info');
+      setPreview(false);
+    } catch (err: any) {
+      setProblem(err?.message || '启动填表失败');
+      void loadAutoFillJob();
+      if (err.code !== 'REDACTION_BLOCKED') { setCompiledKey(''); void loadBundles(true); }
+    } finally { lock.current = false; setStartingAutoFill(false); }
   };
 
   const handleStopAutoFill = async () => {
     try {
-      const res = await maitianReq<{ stopped: boolean; job: AutoFillJobSnapshot | null }>('/api/maitian/publish/stop', 'POST', {});
-      setAutoFillJob(res.job);
-      showToast('已停止自动填表任务', 'info');
+      const res = await maitianReq<{ stopped: boolean; job: AutoFillJobSnapshot | null }>('/api/maitian/publish/stop', 'POST', { jobId: autoFillJob?.jobId });
+      ++poll.current; setAutoFillJob(res.job);
+      showToast(res.stopped ? '已停止后续填表。已传到平台的内容请在原页面查看。' : '任务已经结束。', 'info');
     } catch (err: any) { showToast(err?.message || '停止失败', 'error'); }
   };
 
@@ -335,7 +485,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
 
   const handleOpenPublish = async (targetDir?: string, plats?: string[]) => {
     const bundleDir = targetDir || activeBundle?.bundleDir;
-    if (!bundleDir) return showToast('请先点击「编译生成麦田工程包」生成 publish.json 后再打开上传页', 'warning');
+    if (!bundleDir) return showToast('请先预览文案和封面', 'warning');
     const platformsToOpen = plats?.length ? plats : selectedPlatforms;
     if (!platformsToOpen.length) return showToast('请至少勾选一个需要打开的平台', 'warning');
     try {
@@ -415,20 +565,197 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
 
   return (
     <div className="studio-page">
-      <PageHeader eyebrow="麦田 · Scheme B 全栈直连" title="多平台分发与长势监控"
-        description="编译 publish.json 工程包，通过隔离的专用 Chrome 与麦田助手填表，不会自动点击发布。可回收全平台粉丝、播放和互动数据。">
+      <PageHeader eyebrow="个人内容工作台" title="麦田多平台分发"
+        description="一条成片，分平台配文和封面。发完自动回查作品，留存链接。">
         <div className="segments">
-          {([['all', '全部总览'], ['compile', '编译与填表'], ['bundles', `工程包 (${bundles.length})`], ['analytics', '长势监控']] as const).map(([id, label]) => (
+          {([['compile', '分发'], ['bundles', `工程包 (${bundles.length})`], ['analytics', '长势监控'], ['all', '全部']] as const).map(([id, label]) => (
             <button key={id} onClick={() => setActiveTab(id)} aria-pressed={activeTab === id} className="segment">{label}</button>
           ))}
         </div>
       </PageHeader>
+      {codeSync?.message && <p role="status" className="text-xs text-warning px-1 break-words">代码同步 · {codeSync.message}</p>}
 
-      {/* SECTION 1: Runtime Status, Chrome Launch & 6-Platform Login Check */}
-      <section className="panel p-4 space-y-3.5">
+      {(activeTab === 'all' || activeTab === 'compile') && (
+        <section className="space-y-4">
+          <div className="panel p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold">
+                <Layers size={16} className="text-accent"/>分发内容
+              </h2>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-subtle bg-surface-subtle text-muted text-xs">
+                  <Search size={13}/><input type="search" value={filter} onChange={e => setFilter(e.target.value)}
+                    disabled={binding || exporting || startingAutoFill} aria-label="搜索工程包或项目" placeholder="搜索工程包或项目" className="bg-transparent focus:outline-none text-primary w-32 sm:w-44"/>
+                </label>
+                <button type="button" className="p-1.5 text-muted hover:text-primary" aria-label="刷新工程包" onClick={() => void loadBundles()}>
+                  <RefreshCw size={15} className={loading.bundles ? 'animate-spin' : ''}/>
+                </button>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <select value={filter ? '' : choice} disabled={binding || startingAutoFill || exporting} onChange={e => choose(e.target.value)} aria-label="工程包或内容项目"
+                className="w-full min-w-0 truncate py-3 pl-3 pr-7 bg-surface-subtle text-sm text-primary font-semibold border border-strong rounded-lg focus:ring-2 focus:ring-accent">
+                <option disabled value="">{filter ? `找到 ${findBundles.length + findProjects.length} 项，选择一项` : loading.bundles ? '正在读取本机素材…' : '请选择内容'}</option>
+                {findBundles.length > 0 && <optgroup label="已备好的工程包">{findBundles.map(b => (
+                  <option key={b.bundleDir} value={'b:' + b.bundleDir}>{b.projectTitle}　·　{fmtTime(b.updatedAt)}</option>
+                ))}</optgroup>}
+                {findProjects.length > 0 && <optgroup label="内容项目">{findProjects.map(p => (
+                  <option key={p.id} value={'p:' + p.id}>{p.title || '未命名项目'}　·　{p.variants?.length || 0} 版</option>
+                ))}</optgroup>}
+              </select>
+              {filter && <div className="max-h-44 overflow-y-auto divide-y divide-[rgb(var(--border-subtle))] text-xs">
+                {findBundles.slice(0, 5).map(b => <button type="button" key={b.bundleDir} onClick={() => choose('b:' + b.bundleDir)} className="block w-full px-2 py-2.5 text-left hover:bg-surface-subtle"><span className="text-accent mr-2">工程包</span>{b.projectTitle}</button>)}
+                {findProjects.slice(0, 8).map(p => <button type="button" key={p.id} onClick={() => choose('p:' + p.id)} className="block w-full px-2 py-2.5 text-left hover:bg-surface-subtle"><span className="text-muted mr-2">项目</span>{p.title}</button>)}
+                {!findBundles.length && !findProjects.length && <p className="text-muted py-2">没有匹配内容，可尝试另一个关键词。</p>}
+              </div>}
+              <div className="flex items-center flex-wrap text-xs text-muted gap-x-4 gap-y-1.5">
+                <span className="inline-flex items-center gap-1.5"><Video size={14}/>{hasVideo ? '视频已关联' : '纯文字或图文'}</span>
+                {activeBundle ? <>
+                  <span className="inline-flex items-center gap-1.5"><ImageIcon size={14}/>{activeBundle.coversCopied.length} 张封面</span>
+                  <span>现成工程包 · 直接填表</span>
+                  {activeBundle.schedule && <span className="text-warning">预定 {fmtTime(activeBundle.schedule)}</span>}
+                </> : selectedProject && <span>{selectedVariants.length} 个平台版本 · 按当前母稿和各平台版本准备</span>}
+                {selectedProject && onJumpToProject && <button type="button" className="ml-auto text-accent hover:underline" onClick={() => onJumpToProject(selectedProject.id)}>编辑原项目 ↗</button>}
+              </div>
+              {!hasVideo && !reading && (sourceBundle || selectedProject) && (
+                <label className="flex justify-center items-center gap-2 py-3 px-2 border border-dashed border-strong text-xs rounded-lg text-accent cursor-pointer hover:bg-accent-soft"
+                  onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); void bindFile(e.dataTransfer.files[0]); }}>
+                  <input type="file" className="sr-only" aria-label="添加成片" disabled={busy} accept=".mp4,.mov,.mkv,.webm"
+                    onChange={e => { void bindFile(e.target.files?.[0]); e.target.value = ''; }}/>
+                  {binding ? <><RefreshCw size={14} className="animate-spin"/>正在本机保存并校验成片…</>
+                    : <><Video size={14}/>拖入或选择成片，添加到当前{sourceBundle ? '工程包' : '项目'}</>}
+                </label>
+              )}
+            </div>
+
+            <div className="space-y-2.5 pt-3.5 border-t border-subtle">
+              <div className="flex items-center gap-2 flex-wrap justify-between">
+                <span className="font-semibold text-[13px]">发到哪里 <span className="font-normal text-muted tabular-nums">· 已选 {selectedPlatforms.length}</span></span>
+                <div className="flex flex-wrap gap-3 text-[11px] text-muted">
+                  <button type="button" className="hover:text-accent" onClick={() => pick(defaultVideoChannels)}>视频四站</button>
+                  <button type="button" className="hover:text-accent" onClick={() => pick(usual)}>常用六平台</button>
+                  <button type="button" className="hover:text-accent" onClick={() => pick(channels.filter(domestic))}>仅国内</button>
+                  <button type="button" className="hover:text-accent" onClick={() => pick([...channels])}>全选</button>
+                  <button type="button" className="hover:text-accent" onClick={() => pick([])}>清空</button>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 lg:grid-cols-4 gap-1.5 sm:gap-2">
+                {channels.map(id => {
+                  const checked = selectedPlatforms.includes(id), enabled = available.includes(id);
+                  const draft = platformDraft(activeBundle?.publishJson, id);
+                  const detail = !enabled ? (!hasVideo && videoRequired(id) ? '需关联成片' : '暂无此版本')
+                    : draft?.derivedFrom ? `沿用${names[draft.derivedFrom]}文案`
+                    : id === 'gzh' ? '文章 · 图文封面' : id === 'x' ? hasVideo ? '视频帖' : '文字帖'
+                    : ({ channels: '个人页 + 分享卡片', xhs: '竖版 3:4', douyin: '横竖双封面', bilibili: '横版 4:3', youtube: '宽屏 16:9' })[id];
+                  const video = id === 'gzh' ? null : draft?.video || activeBundle?.publishJson?.video;
+                  return (
+                    <label key={id} className={`flex items-start gap-1.5 sm:gap-2 px-1.5 sm:px-3 py-2.5 rounded-lg border transition-colors min-w-0 ${checked ? 'border-accent/50 bg-accent-soft' : 'bg-surface border-subtle'} ${enabled ? 'cursor-pointer hover:border-accent' : 'opacity-60 cursor-default'}`}>
+                      <input type="checkbox" aria-label={names[id]} checked={checked} disabled={!enabled || startingAutoFill || exporting}
+                        onChange={e => pick(e.target.checked ? [...preferred, id] : preferred.filter(p => p !== id))}
+                        className="mt-0.5 shrink-0 accent-[rgb(var(--accent))]"/>
+                      <span className="min-w-0 space-y-0.5">
+                        <span className="block text-[13px] font-semibold">{names[id]}</span>
+                        <span className={`${enabled ? 'hidden sm:block' : 'block'} text-[11px] text-muted`}>{detail}</span>
+                        {video && <span className="hidden sm:block text-[10px] text-muted truncate" title={video}>{video}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            {selectedProject && <details className="text-xs text-muted">
+              <summary className="cursor-pointer w-fit hover:text-primary">定时、期数与账号标签{cfg.schedule ? ` · ${cfg.schedule.replace('T', ' ')} 北京时间` : ''}</summary>
+              <div className="mt-3 grid sm:grid-cols-3 gap-2">
+                <label>预定时间（北京）<input type="datetime-local" value={cfg.schedule} onChange={e => setCfg(c => ({...c, schedule: e.target.value}))} className="mt-1 w-full bg-surface-subtle border border-subtle text-primary rounded-lg px-2 py-2"/></label>
+                <label>期数<input type="number" min="1" value={cfg.episode} onChange={e => setCfg(c => ({...c, episode: e.target.value}))} className="mt-1 w-full bg-surface-subtle text-primary border border-subtle rounded-lg px-2 py-2"/></label>
+                <label>标签（用逗号分隔）<input value={cfg.tags} onChange={e => setCfg(c => ({...c, tags: e.target.value}))} className="mt-1 w-full bg-surface-subtle text-primary border border-subtle rounded-lg px-2 py-2"/></label>
+              </div>
+            </details>}
+            {(problem || pollFailed) && <div role="alert" className="text-xs text-danger px-3 py-2 bg-danger/10 rounded-lg">{problem || '本机连接暂时中断，正在恢复进度。请勿重复启动。'}</div>}
+            {activeBundle?.validation.errors.length > 0 && <ul className="text-xs text-warning space-y-1">
+              {activeBundle.validation.errors.map((e, i) => <li key={i}>· {e}</li>)}
+            </ul>}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-subtle">
+              <div className="text-[11px] text-muted leading-5 min-w-0">
+                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                  <span className="inline-flex gap-1.5 items-center"><span className={`w-1.5 h-1.5 rounded-full ${status?.cdpRunning ? 'bg-success' : 'bg-muted'}`}/>{status?.cdpRunning ? '专用浏览器在线' : '按需启动专用浏览器'}</span>
+                  {selectedPlatforms.some(domestic) && <span>{checkNetwork ? '国内上传前检查出口' : '已关闭本次出口检查'}</span>}
+                </div>
+                <p>复用原登录，填表模式停在编辑页。</p>
+              </div>
+              <div className="flex flex-wrap gap-2 items-center w-full sm:w-auto">
+                {activeBundle && <button type="button" className="hidden sm:block text-xs text-muted px-1.5 hover:text-accent" disabled={busy || openingTabs || !selectedPlatforms.length} onClick={() => handleOpenPublish()}>{openingTabs ? '打开中…' : '仅打开页面'}</button>}
+                <button type="button" className="btn-secondary text-xs sm:text-sm flex-1 sm:flex-initial py-2.5 px-1 sm:px-3.5" disabled={binding || reading || !!filter || exporting || startingAutoFill || !selectedPlatforms.length || (!activeBundle && busy)} onClick={showPreview}>
+                  <Eye size={15}/>{blockedExport === exportKey ? '确认并生成匿名预览' : preview && activeBundle ? '收起预览' : '先看文案和封面'}
+                </button>
+                <button type="button" disabled={busy || !!filter || pollFailed || !selectedPlatforms.length || blockedExport === exportKey}
+                  onClick={() => handleStartAutoFill()} className="btn-secondary text-xs sm:text-sm flex-1 sm:flex-initial py-2.5 px-1 sm:px-5">
+                  {busy ? <RefreshCw size={15} className="animate-spin"/> : <Send size={15}/>}
+                  {binding ? '校验成片中' : exporting ? '正在准备素材…' : startingAutoFill ? '启动中…' : autoFillJob?.running ? '分发进行中' : '一键上传并填表'}
+                </button>
+              </div>
+            </div>
+            {hasVideo && selectedPlatforms.length>0 && <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-3 flex items-center gap-3 justify-between flex-wrap" aria-label="视频直发">
+              <div className="space-y-1.5 min-w-0">
+                <div className="text-[13px] font-semibold">{directTargets.length ? '公开发布到 '+directTargets.map(id=>names[id]).join('、') : '当前选择仅支持填表'}</div>
+                <div className="flex items-center flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
+                  {directTargets.some(domestic) && <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={!!activeBundle?.publishJson?.aiGenerated||aiVideo}
+                      disabled={busy||!!activeBundle?.publishJson?.aiGenerated} onChange={e=>setAiVideo(e.target.checked)}/>含 AI 生成内容</label>}
+                  {selectedPlatforms.includes('x') && selectedPlatforms.length>1 && <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" disabled={busy} checked={includeX} onChange={e=>setIncludeX(e.target.checked)}/>同时发布到 X</label>}
+                  {selectedPlatforms.some(id=>['gzh','youtube'].includes(id)) && <span>公众号和 YouTube 仅填表</span>}
+                </div>
+                <p className="text-[11px] text-muted">{activeBundle?.schedule||(!sourceBundle&&cfg.schedule) ? '定时稿保留原计划，请使用填表模式' :
+                  directTargets.some(domestic) ? '自动检查国内分流，核对封面和声明，提交后查回执' : '复用专用浏览器，提交后核对作品链接'}</p>
+              </div>
+              <button type="button" className="btn-primary px-5 py-2.5 text-sm w-full sm:w-auto"
+                disabled={busy || !!filter || pollFailed || !directTargets.length || blockedExport===exportKey || !!activeBundle?.schedule || (!sourceBundle && !!cfg.schedule)}
+                onClick={()=>handleStartAutoFill(undefined,directTargets,false,false,'publish')}><Send size={15}/>直接发布{directTargets.length?' · '+directTargets.length+' 站':''}</button>
+            </div>}
+            {blockedExport === exportKey && <p className="text-xs text-warning">原稿已拦截。确认后只生成经过复查的匿名副本，不会开始上传。</p>}
+            {lastOpenRes && <p className="text-xs text-secondary">已打开 {lastOpenRes.openedPlatforms.map(o => o.name).join('、') || '0 个页面'}，未自动填写。</p>}
+          </div>
+
+          {autoFillJob && (!preview || autoFillJob.running) && <MaitianProgress key={autoFillJob.jobId} job={autoFillJob} busy={busy} stop={handleStopAutoFill} focus={handleFocusTab}
+            verify={ids=>handleStartAutoFill(autoFillJob.bundleDir,ids,false,false,'verify')}
+            retry={(ids, force) => autoFillJob.action==='publish' && !force
+              ? handleStartAutoFill(autoFillJob.bundleDir,ids,false,false,'publish')
+              : handleStartAutoFill(autoFillJob.bundleDir, ids, true, force)}/>}
+          {activeBundle && !preview && !autoFillJob?.running && <MaitianReceipts key={activeBundle.bundleDir} bundleDir={activeBundle.bundleDir}
+            version={(activeBundle.updatedAt || '')+(autoFillJob?.finishedAt || '')} busy={busy}
+            visibleUrls={autoFillJob?.states.map(s=>s.receipt?.url).filter(Boolean)||[]}
+            onVerify={ids=>handleStartAutoFill(activeBundle.bundleDir,ids,false,false,'verify')}/>}
+          {preview && activeBundle && <div className="panel p-4 sm:p-5 space-y-3">
+            <MaitianPreview bundle={activeBundle} ids={selectedPlatforms} copy={copyText} busy={busy} saved={updated => {
+              previewVersion.current = updated.updatedAt;
+              setBundles(list => list.map(b => b.bundleDir === updated.bundleDir ? updated : b));
+              if (selectedProject) { setLatestExport(updated); setCompiledKey(exportKey); }
+              setProblem(''); showToast('已更新当前平台文案', 'success');
+              void loadBundles(true);
+            }}/>
+            <div className="text-[11px] space-y-1 text-warning">{activeBundle.validation.warnings.map((w, i) => <p key={i}>{w}</p>)}</div>
+            <div className="flex items-center flex-wrap justify-between gap-2 pt-2 border-t border-subtle text-xs text-muted">
+              <button type="button" className="hover:text-accent" onClick={() => setShowJson(v => !v)}>{showJson ? '收起工程信息' : '查看工程信息'}</button>
+              <button type="button" className="inline-flex items-center gap-1 hover:text-accent" onClick={() => copyText(activeBundle.bundleDir, 'active-dir', '已复制工程包目录')}><CopyIco id="active-dir"/>复制工程包目录</button>
+            </div>
+            {showJson && <div className="space-y-2 text-xs text-secondary">
+              <p>{activeBundle.bundleDir}</p>
+              <button type="button" className="text-accent" onClick={() => copyText(JSON.stringify(activeBundle.publishJson, null, 2), 'copy-json')}>复制 publish.json</button>
+              <pre className="max-h-64 overflow-auto bg-surface-subtle p-3 rounded-lg">{JSON.stringify(activeBundle.publishJson, null, 2)}</pre>
+            </div>}
+          </div>}
+
+          <details className="panel p-4 text-xs">
+            <summary className="cursor-pointer text-secondary font-semibold">登录与网络设置 <span className="text-muted ml-2 font-normal">专用 Chrome · 线路检测 · 扩展</span></summary>
+            {codeSync && ['push','pull','unchanged','deferred'].includes(codeSync.operation) &&
+              <p className="text-xs text-muted mt-2">GitHub · {({push:'已推送麦田代码',pull:'已拉取新代码',unchanged:'提交一致',deferred:'本次分发结束后再同步'})[codeSync.operation]}</p>}
+            <div className="space-y-3.5 mt-4">
+              <label className="flex gap-2 items-start text-secondary"><input type="checkbox" checked={checkNetwork} disabled={busy} onChange={e => setCheckNetwork(e.target.checked)}/>填表时检查国内出口。视频直发始终检查，未确认大陆出口时国内平台暂停，X 继续。</label>
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <div className="inline-flex flex-wrap items-center gap-2 text-secondary">
+              <span className="basis-full text-[11px] text-muted">国内直连模式下，必要时会临时将 Clash Verge 从全局切到规则，影响整台 Mac 的新连接。VPN 保持开启，任务结束后自动恢复。</span>
               <span className={`w-2 h-2 rounded-full ${status?.cdpRunning ? 'bg-success animate-pulse' : 'bg-muted'}`} />
               <span className="font-semibold">专用 Chrome (CDP {status?.cdpPort || 9333})</span>
               <span className={`px-1.5 py-0.5 rounded text-[11px] ${status?.cdpRunning ? 'bg-success/10 text-success' : 'bg-surface-hover text-muted'}`}>
@@ -449,40 +776,40 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" disabled={launching !== 'none'} onClick={() => launchChrome({ openLoginTabs: false }, '专用 Chrome 已启动并自动加载麦田发布助手插件')} className="px-3 py-1.5 btn-secondary"><Zap className="w-3.5 h-3.5" />{launching === 'chrome' ? '启动中...' : '启动专用 Chrome (自动加载麦田插件)'}</button>
-            <button type="button" disabled={launching !== 'none'} onClick={() => launchChrome({ openLoginTabs: true }, '已在专用 Chrome 拉起六大创作者后台，请扫码登录')} className="px-3 py-1.5 btn-secondary"><ExternalLink className="w-3.5 h-3.5" />{launching === 'login' ? '正在拉起...' : '一键打开六大后台扫码登录'}</button>
-            <button type="button" disabled={checkingLogins} onClick={handleCheckLogins} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong"><RefreshCw className={`w-3.5 h-3.5 ${checkingLogins ? 'animate-spin' : ''}`} />{checkingLogins ? '检测登录态中...' : '检测各平台登录态'}</button>
+            <button type="button" disabled={launching !== 'none' || !selectedPlatforms.length} onClick={() => launchChrome({ openLoginTabs: true }, '已检查创作者后台窗口，仅在平台要求时登录')} className="px-3 py-1.5 btn-secondary"><ExternalLink className="w-3.5 h-3.5" />{launching === 'login' ? '正在拉起...' : '打开所选平台后台'}</button>
+            <button type="button" disabled={checkingLogins || !selectedPlatforms.length} onClick={handleCheckLogins} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong"><RefreshCw className={`w-3.5 h-3.5 ${checkingLogins ? 'animate-spin' : ''}`} />{checkingLogins ? '检测登录态中...' : '检查所选平台登录'}</button>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-subtle text-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-muted font-medium">六大创作者后台登录态：</span>
-            {PLATFORMS.map(p => {
+            <span className="text-muted font-medium">登录状态</span>
+            {[...PLATFORMS, GZH_META].filter(p => selectedPlatforms.includes(p.id)).map(p => {
               const st = loginCheck?.states?.[p.id] || (p.id === 'xhs' ? loginCheck?.states?.xiaohongshu : undefined);
               const checked = Boolean(loginCheck?.cdpRunning && st), ok = Boolean(st?.loggedIn);
               return (
-                <span key={p.id} title={st?.note || st?.url || '点击右侧「检测各平台登录态」实时核验'} className="inline-flex items-center gap-1.5 py-1 text-[11px] font-medium text-secondary">
+                <span key={p.id} title={st?.note || st?.url || '点「检查所选平台登录」查看'} className="inline-flex items-center gap-1.5 py-1 text-[11px] font-medium text-secondary">
                   <span className={`w-1.5 h-1.5 rounded-full ${!checked ? 'bg-muted' : ok ? 'bg-success' : 'bg-warning'}`} />
-                  <span>{p.shortLabel}</span><span className="text-muted">{!checked ? '待检测' : ok ? '已登录' : '需扫码'}</span>
+                  <span>{p.shortLabel}</span><span className="text-muted">{!checked ? '待检测' : ok ? '已登录' : /未登录|扫码登录/.test(st?.note || '') && !/可能|异常/.test(st?.note || '') ? '需验证' : '未确认'}</span>
                 </span>
               );
             })}
           </div>
-          <span className="text-[11px] text-muted">独立配置目录隔离运行（零触碰系统默认 Chrome 密码与 Cookie）{loginCheck?.checkedAt ? ` · 检测于 ${fmtTime(loginCheck.checkedAt)}` : ''}</span>
+          <span className="text-[11px] text-muted">只使用麦田专用浏览器{loginCheck?.checkedAt ? ` · 检测于 ${fmtTime(loginCheck.checkedAt)}` : ''}</span>
         </div>
 
         {/* Domestic China IP Routing Strip (Never touches host VPN) */}
         <div className="pt-2.5 border-t border-subtle space-y-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-secondary font-semibold">🌐 国内四平台出口分流（不动系统全局 VPN）：</span>
+              <span className="text-secondary font-semibold">🌐 麦田浏览器分流</span>
               <select
                 value={proxyCfg.mode}
                 onChange={e => setProxyCfg(c => ({ ...c, mode: e.target.value as MaitianProxyMode }))}
                 className="px-2.5 py-1 rounded-lg bg-surface border border-strong text-xs text-primary focus:outline-none"
               >
-                <option value="bypass_domestic">方案 2：国内四平台直连绕过系统代理（零成本）</option>
-                <option value="custom_domestic_proxy">方案 1：国内四平台走指定中国出口代理 (PAC / 兼容 TUN)</option>
+                <option value="bypass_domestic">国内域名优先直连</option>
+                <option value="custom_domestic_proxy">国内域名使用指定代理</option>
                 <option value="system_default">跟随系统默认网络</option>
               </select>
               {proxyCfg.mode === 'custom_domestic_proxy' && (
@@ -496,7 +823,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button type="button" disabled={savingProxy} onClick={() => handleSaveProxyAndRestart()} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-medium">
+              <button type="button" disabled={savingProxy || busy} onClick={() => handleSaveProxyAndRestart()} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-medium">
                 <RefreshCw className={`w-3 h-3 ${savingProxy ? 'animate-spin' : ''}`} />{savingProxy ? '重启生效中...' : '应用并重启专用 Chrome'}
               </button>
               <button type="button" disabled={checkingIp} onClick={handleCheckExitIps} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong text-[11px] font-medium">
@@ -507,7 +834,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
           {ipCheck && (
             <div className={`px-3 py-2 rounded-xl border text-[11px] space-y-1 ${ipCheck.verdict === 'ok_split' ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200' : 'bg-amber-950/40 border-amber-700/60 text-amber-200'}`}>
               <div className="flex flex-wrap items-center gap-3 font-medium">
-                <span>国内四平台实测出口：{ipCheck.domestic?.ok ? `${ipCheck.domestic.location} (${ipCheck.domestic.ip})` : ipCheck.domestic?.error || '未测到'}</span>
+                <span>国内检测站：{ipCheck.domestic?.ok ? `${ipCheck.domestic.location} (${ipCheck.domestic.ip})` : ipCheck.domestic?.error || '未测到'}</span>
                 <span className="opacity-50">|</span>
                 <span>海外 (YT/X) 实测出口：{ipCheck.global?.ok ? `${ipCheck.global.location} (${ipCheck.global.ip})` : ipCheck.global?.error || '未测到'}</span>
               </div>
@@ -515,233 +842,8 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
             </div>
           )}
         </div>
-      </section>
-
-      {/* SECTION 2: Compile & Open Upload Tabs */}
-      {(activeTab === 'all' || activeTab === 'compile') && (
-        <section className="panel p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle pb-3.5">
-            <div>
-              <h2 className="text-sm font-bold text-primary flex items-center gap-2"><Layers className="w-4 h-4 text-secondary" /><span>编译麦田发布工程包 (<code className="font-mono">publish.json</code>) 与一键填表</span></h2>
-              <p className="text-xs text-muted mt-0.5">自动映射项目母稿、各平台子版本、视频成片与 3:4 / 4:3 / 16:9 封面，执行国内平台防限流词与 X 280 字重预检</p>
             </div>
-            {selectedProject && onJumpToProject && (
-              <button type="button" onClick={() => onJumpToProject(selectedProject.id)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover text-primary border border-strong self-start">返回项目工坊精修图文/封面 <ArrowUpRight className="w-3.5 h-3.5 text-muted" /></button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-5 space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-secondary mb-1.5">1. 选择待分发的内容项目 ({safeProjects.length})</label>
-                {!safeProjects.length ? (
-                  <div className="p-4 panel text-xs text-muted">当前暂无内容项目，请先在「项目与多平台工坊」创建项目</div>
-                ) : (
-                  <select value={selectedProjectId} onChange={e => { setSelectedProjectId(e.target.value); setLastOpenRes(null); }} className="w-full px-3 py-2.5 rounded-lg bg-surface-subtle border border-strong text-xs text-primary">
-                    {safeProjects.map(p => <option key={p.id} value={p.id}>{p.title || '未命名项目'} · ({p.variants?.length || 0} 个平台版本 · {p.status})</option>)}
-                  </select>
-                )}
-              </div>
-
-              {selectedProject && (
-                <div className="p-3.5 panel space-y-2.5 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="font-semibold text-primary line-clamp-1">{selectedProject.title}</div>
-                    <span className="px-2 py-0.5 rounded-md bg-surface-hover text-secondary text-[11px] tabular-nums shrink-0">Rev #{selectedProject.masterDraft?.currentRev ?? 1}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${hasVideo ? 'bg-success/10 border-subtle text-success' : 'bg-surface-hover border-strong text-muted'}`}><Video className="w-3 h-3" />{hasVideo ? '已关联本地视频' : '暂无视频(纯图文/待传成片)'}</span>
-                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${coverCount > 0 ? 'bg-surface-subtle border-subtle text-secondary' : 'bg-surface-hover border-strong text-muted'}`}><ImageIcon className="w-3 h-3" />已配封面 {coverCount} 张</span>
-                    <span className="px-2 py-0.5 rounded-md bg-surface-hover border border-strong text-secondary">母稿 {masterLen} 字</span>
-                  </div>
-                  <div className="pt-1.5 border-t border-subtle">
-                    <div className="text-[11px] text-muted mb-1.5">项目内已有平台子版本：</div>
-                    {!selectedVariants.length ? <span className="text-[11px] text-warning">尚未拆分子平台版本（编译时将基于项目母稿自动派生默认文案）</span> : (
-                      <div className="flex flex-wrap gap-1.5">
-                        {selectedVariants.map(v => (
-                          <span key={v.id} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] border ${v.status === 'published' ? 'bg-success/10 border-subtle text-success' : 'bg-surface-hover border-strong text-primary'}`}>
-                            {WB_NAMES[v.platform] || v.platform}{v.status === 'published' && <CheckCircle2 className="w-3 h-3 text-success" />}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {safeProjects.length > 1 && (
-                <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
-                  {safeProjects.slice(0, 12).map(proj => (
-                    <button key={proj.id} type="button" onClick={() => setSelectedProjectId(proj.id)} className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs border transition-colors ${proj.id === selectedProjectId ? 'bg-accent-soft border-accent text-primary' : 'bg-surface border-subtle text-secondary hover:bg-surface-hover'}`}>
-                      <span className="truncate font-medium">{proj.title}</span>
-                      <span className="flex items-center gap-1.5 shrink-0">
-                        {bundles.some(b => b.projectId === proj.id) && <span className="px-1.5 py-0.5 rounded bg-warning/10 text-warning text-[11px]">已编译</span>}
-                        <span className="text-[11px] text-muted">{proj.variants?.length || 0}版</span>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="lg:col-span-7 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Calendar className="w-3.5 h-3.5 text-secondary" />定时发布时间 (可选)</label>
-                  <input type="datetime-local" value={cfg.schedule} onChange={e => setCfg(c => ({ ...c, schedule: e.target.value }))} className="w-full px-2.5 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
-                  {schedulePreview && <div className="mt-1 text-[11px] text-secondary tabular-nums truncate">ISO: {schedulePreview}</div>}
-                </div>
-                <div>
-                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Hash className="w-3.5 h-3.5 text-secondary" />期数序号 episode (可选)</label>
-                  <input type="number" min={1} placeholder="如 18" value={cfg.episode} onChange={e => setCfg(c => ({ ...c, episode: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
-                </div>
-                <div>
-                  <label className="flex items-center gap-1 text-xs font-semibold text-secondary mb-1.5"><Target className="w-3.5 h-3.5 text-secondary" />必带账号标签 (逗号分隔)</label>
-                  <input type="text" placeholder="AI工具, 独立开发" value={cfg.tags} onChange={e => setCfg(c => ({ ...c, tags: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-surface-subtle border border-strong text-xs text-primary" />
-                </div>
-              </div>
-
-              <div className="p-3.5 panel space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-secondary">2. 勾选目标分发平台 ({selectedPlatforms.length}/6)</span>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.map(p => p.id))} className="text-accent hover:underline">全选六大平台</button><span className="text-secondary">|</span>
-                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.filter(p => p.region === 'domestic').map(p => p.id))} className="text-muted hover:text-primary">仅国内四平台</button><span className="text-secondary">|</span>
-                    <button type="button" onClick={() => setSelectedPlatforms(PLATFORMS.filter(p => p.region === 'global').map(p => p.id))} className="text-muted hover:text-primary">仅海外 (YT + X)</button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2">
-                  {PLATFORMS.map(p => {
-                    const checked = selectedPlatforms.includes(p.id);
-                    return (
-                      <label key={p.id} onClick={() => setSelectedPlatforms(prev => prev.includes(p.id) ? prev.filter(x => x !== p.id) : [...prev, p.id])} className={`cursor-pointer flex items-center justify-between px-3 py-2 rounded-xl border text-xs font-medium select-none ${checked ? 'bg-accent-soft border-accent text-accent' : 'bg-surface border-subtle text-muted hover:border-strong'}`}>
-                        <span className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={() => {}} className="rounded border-strong bg-surface-hover text-primary" /><span>{p.label}</span></span>
-                        <span className="text-[11px]">{p.region === 'domestic' ? '防限流严检' : '海外'}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                <button type="button" disabled={exporting || !selectedProjectId} onClick={handleExportBundle} className="sm:flex-1 gap-2 px-3.5 py-2.5 btn-secondary">
-                  {exporting ? '编译中...' : '1. 编译工程包'}
-                </button>
-                <button type="button" disabled={startingAutoFill || Boolean(autoFillJob?.running) || !activeBundle?.bundleDir} onClick={() => handleStartAutoFill()} className="sm:flex-[1.6] gap-2 px-4 py-2.5 btn-primary">
-                  <Zap className="w-3.5 h-3.5" />{startingAutoFill ? '正在并发启动...' : autoFillJob?.running ? '并发上传填表中...' : '2. 一键并发上传并填表（免插件选目录）'}
-                </button>
-                <button type="button" disabled={openingTabs || !activeBundle?.bundleDir} onClick={() => handleOpenPublish()} title="仅打开空白上传页，手动通过浏览器侧边栏填表" className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium bg-surface-subtle hover:bg-surface-hover disabled:opacity-40 text-primary border border-strong">
-                  <Send className="w-3.5 h-3.5" />{openingTabs ? '打开中...' : '仅开上传页'}
-                </button>
-              </div>
-
-              {autoFillJob && (
-                <div className="p-3.5 rounded-xl bg-surface-subtle border border-subtle space-y-2.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className={`w-2 h-2 rounded-full ${autoFillJob.running ? 'bg-success animate-pulse' : autoFillJob.error ? 'bg-danger' : 'bg-accent'}`} />
-                      <span className="font-semibold text-primary">{autoFillJob.running ? `正在并发自动上传填表：${autoFillJob.name}` : `自动填表状态：${autoFillJob.name}`}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {autoFillJob.running ? (
-                        <button type="button" onClick={handleStopAutoFill} className="px-2.5 py-1 rounded-lg bg-danger/10 hover:bg-surface-hover text-danger border border-subtle text-[11px] font-medium">停止任务</button>
-                      ) : (
-                        autoFillJob.states.some(s => ['未登录', '异常', '上传超时', '已停止'].includes(s.status)) && (
-                          <button type="button" onClick={() => handleStartAutoFill(autoFillJob.bundleDir, autoFillJob.states.filter(s => ['未登录', '异常', '上传超时', '已停止'].includes(s.status)).map(s => s.id), true)} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-warning/10 hover:bg-surface-hover text-warning border border-subtle text-[11px] font-medium"><RefreshCw className="w-3 h-3" />一键重试全部失败项</button>
-                        )
-                      )}
-                    </div>
-                  </div>
-                  {autoFillJob.error && <div className="px-2.5 py-1.5 rounded-lg bg-danger/10 border border-subtle text-danger text-[11px]">{autoFillJob.error}</div>}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {autoFillJob.states.map(st => {
-                      const isOk = ['待你发布', '已填写'].includes(st.status);
-                      const isErr = ['未登录', '异常', '上传超时', '已停止'].includes(st.status);
-                      const pillCls = isOk ? 'bg-success/10 border-subtle text-success' : isErr ? 'bg-danger/10 border-subtle text-danger' : 'bg-surface-subtle border-subtle text-secondary';
-                      const lastLogs = st.logs.slice(-3);
-                      return (
-                        <div key={st.id} className="p-2.5 rounded-lg bg-surface border border-subtle space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-primary">{st.name}</span>
-                              <span className={`px-1.5 py-0.5 rounded border text-[11px] font-medium ${pillCls}`}>{st.status}</span>
-                            </div>
-                            <div className="flex items-center gap-1">
-                              {st.tabId && (
-                                <button type="button" onClick={() => handleFocusTab(st.tabId!)} className="px-2 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-primary border border-strong text-[11px]">切到页面</button>
-                              )}
-                              {!autoFillJob.running && isErr && (
-                                <button type="button" onClick={() => handleStartAutoFill(autoFillJob.bundleDir, [st.id], true)} className="px-2 py-0.5 rounded bg-surface-subtle hover:bg-surface-hover text-accent border border-subtle text-[11px]">单独重试</button>
-                              )}
-                            </div>
-                          </div>
-                          {lastLogs.length > 0 && (
-                            <ul className="space-y-0.5 text-[11px] leading-snug">
-                              {lastLogs.map((l, i) => (
-                                <li key={i} className={l.kind === 'err' ? 'text-danger' : l.kind === 'ok' ? 'text-success' : 'text-muted'}>· {l.msg}</li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-surface-subtle border border-subtle text-xs text-secondary">
-                <Info className="w-4 h-4 text-secondary shrink-0 mt-0.5" />
-                <span><strong className="font-semibold">安全填表边界：</strong>国内平台（B站/小红书/抖音/视频号）严格只填表不自动点发布，请检查原创声明后手动点击发布</span>
-              </div>
-
-              {lastOpenRes?.openedPlatforms && (
-                <div className="p-3 rounded-xl bg-surface-subtle border border-subtle text-xs space-y-1.5">
-                  <div className="font-semibold text-success flex items-center gap-1.5"><CheckCircle2 className="w-4 h-4 text-success" />已在专用 Chrome 打开 {lastOpenRes.openedPlatforms.length} 个上传页（点击右上角麦田发布助手选择工程目录一键填表）：</div>
-                  <div className="flex flex-wrap gap-1.5">{lastOpenRes.openedPlatforms.map((op, i) => <span key={i} className="px-2 py-0.5 rounded bg-surface-subtle border border-subtle text-secondary text-[11px]">{op.name || op.platform}</span>)}</div>
-                </div>
-              )}
-
-              {activeBundle && (
-                <div className="p-4 rounded-xl bg-surface border border-strong space-y-3 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-primary">当前项目工程包就绪</span>
-                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${activeBundle.validation.valid ? 'bg-success/10 border-subtle text-success' : 'bg-danger/10 border-subtle text-danger'}`}>
-                        {activeBundle.validation.valid ? <><CheckCircle2 className="w-3 h-3" /> 校验通过</> : <><AlertCircle className="w-3 h-3" /> 含 {activeBundle.validation.errors.length} 项阻断错误</>}
-                      </span>
-                      {activeBundle.validation.warnings.length > 0 && <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-warning/10 border border-subtle text-warning"><AlertTriangle className="w-3 h-3" /> {activeBundle.validation.warnings.length} 项提示</span>}
-                    </div>
-                    <button type="button" onClick={() => setShowJson(v => !v)} className="inline-flex items-center gap-1 text-accent hover:underline text-[11px] font-medium"><Eye className="w-3.5 h-3.5" />{showJson ? '收起 publish.json' : '预览 publish.json'}</button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-subtle border border-subtle">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-muted">工程包本地路径（可在 Chrome 麦田发布助手侧边栏「视频分发」直接选择此目录）：</div>
-                      <div className="tabular-nums text-[11px] text-accent truncate mt-0.5">{activeBundle.bundleDir}</div>
-                    </div>
-                    <button type="button" onClick={() => copyText(activeBundle.bundleDir, 'active-dir', '已复制工程包目录路径')} className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-primary border border-strong text-[11px]"><CopyIco id="active-dir" />复制路径</button>
-                  </div>
-                  {activeBundle.validation.errors.length > 0 && (
-                    <div className="p-3 rounded-xl bg-danger/10 border border-subtle space-y-1">
-                      <div className="font-semibold text-danger flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5 text-danger" />合规与字段阻断项（发前必改，防限流/退回）：</div>
-                      <ul className="list-disc list-inside space-y-0.5 text-[11px] text-danger">{activeBundle.validation.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
-                    </div>
-                  )}
-                  {activeBundle.validation.warnings.length > 0 && (
-                    <div className="p-3 rounded-xl bg-surface-subtle border border-subtle space-y-1">
-                      <div className="font-semibold text-warning flex items-center gap-1.5"><AlertTriangle className="w-3.5 h-3.5 text-warning" />检查提示项：</div>
-                      <ul className="list-disc list-inside space-y-0.5 text-[11px] text-warning">{activeBundle.validation.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>
-                    </div>
-                  )}
-                  {showJson && activeBundle.publishJson && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between"><span className="text-[11px] text-muted font-mono">publish.json</span><button type="button" onClick={() => copyText(JSON.stringify(activeBundle.publishJson, null, 2), 'copy-json', '已复制 publish.json 内容')} className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary"><CopyIco id="copy-json" />复制 JSON</button></div>
-                      <pre className="max-h-64 overflow-auto p-3 rounded-lg bg-surface-subtle border border-subtle text-[11px] text-secondary font-mono leading-relaxed">{JSON.stringify(activeBundle.publishJson, null, 2)}</pre>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
+          </details>
 
           {/* X Articles Guide */}
           <div className="panel overflow-hidden">
@@ -786,7 +888,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
             <button type="button" onClick={() => loadBundles()} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs bg-surface-subtle hover:bg-surface-hover text-primary border border-strong"><RefreshCw className={`w-3.5 h-3.5 ${loading.bundles ? 'animate-spin' : ''}`} />刷新列表</button>
           </div>
           {loading.bundles ? <div className="empty-state">正在扫描本地麦田工程包...</div>
-            : !bundles.length ? <div className="py-8 text-center panel text-xs text-muted">尚未生成任何麦田工程包，请在上方核心工作区选择项目并点击「编译生成麦田工程包」</div>
+            : !bundles.length ? <div className="py-8 text-center panel text-xs text-muted">还没有工程包，在「分发」选择原项目就能准备。</div>
             : (
             <div className="space-y-3">
               {bundles.map(b => {
@@ -815,8 +917,8 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {b.publishJson && <button type="button" onClick={() => setExpandedDir(isJsonOpen ? null : b.bundleDir)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover text-secondary border border-strong text-xs"><Eye className="w-3.5 h-3.5" />{isJsonOpen ? '收起详情' : '查看配置'}</button>}
-                        <button type="button" disabled={startingAutoFill || Boolean(autoFillJob?.running)} onClick={() => handleStartAutoFill(b.bundleDir, b.platforms.length ? b.platforms : selectedPlatforms)} className="px-3 py-1.5 btn-primary"><Zap className="w-3.5 h-3.5" />一键并发上传填表</button>
-                        <button type="button" disabled={openingDir === b.bundleDir} onClick={() => handleOpenPublish(b.bundleDir, b.platforms.length ? b.platforms : selectedPlatforms)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong font-medium text-xs"><Send className="w-3.5 h-3.5" />{openingDir === b.bundleDir ? '拉起中...' : '仅开上传页'}</button>
+                        <button type="button" onClick={() => { choose('b:' + b.bundleDir); setActiveTab('compile'); window.scrollTo({ top: 0 }); }} className="btn-primary px-3 py-1.5">用这份分发</button>
+                        <button type="button" disabled={busy || openingDir === b.bundleDir || !b.platforms.length} onClick={() => handleOpenPublish(b.bundleDir, b.platforms)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-subtle hover:bg-surface-hover disabled:opacity-50 text-primary border border-strong font-medium text-xs"><Send className="w-3.5 h-3.5" />{openingDir === b.bundleDir ? '拉起中...' : '仅开上传页'}</button>
                         <button type="button" onClick={() => openKpiRow(b)} className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-medium text-xs border ${isKpiOpen ? 'btn-primary border-accent' : 'bg-success/10 hover:bg-surface-hover text-success border-subtle'}`}><CheckCircle2 className="w-3.5 h-3.5" />回填已发布链接计入 KPI</button>
                       </div>
                     </div>

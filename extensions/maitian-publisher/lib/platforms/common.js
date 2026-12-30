@@ -1,124 +1,90 @@
 // 适配器共用的小工具
-import { evaluate, insertText, pressKey, sleep, click } from '../cdp.js';
+import { evaluate, insertText, pressKey, sleep, click, waitFor, setFiles, focusEnd } from '../cdp.js';
 
-// 富文本编辑器里输入「#话题」，从联想列表里忽略大小写匹配同名项；若超时无精确匹配则选前缀/包含的首个联想项，避免变黑字。
-// itemsExpr：返回联想项元素数组的表达式
-// editorExpr（可选）：每次输入下一个话题前重新聚焦到编辑器末尾，防止弹窗失焦导致后续话题全变黑字
-// countExpr（可选）：返回当前已高亮蓝字话题数量的表达式，用于验证点击后是否真正转成了蓝字 tag
-export async function pickTopics(
-  ctx,
-  topics,
-  itemsExpr,
-  { realClick = false, editorExpr = '', countExpr = '' } = {}
-) {
-  const picked = [], plain = [];
-  for (const rawTopic of topics) {
-    const t = String(rawTopic || '').replace(/^#+/, '').trim();
-    if (!t) continue;
+// Called exactly once per fresh editor. If Chrome disconnects after selection
+// we cannot prove that the platform did not receive it, so don't try twice.
+export async function startVideo(ctx, input) {
+  if (!ctx.video) throw new Error('没有可上传的成片');
+  if (ctx._selected) throw new Error('本页已选择过视频，请先检查上传状态');
+  const state = await evaluate(ctx.tabId, `(()=>{const i=${input};return !i ? 'missing' : i.files?.length ? 'busy' : 'ok'})()`);
+  if (state !== 'ok') throw new Error(state === 'busy' ? '当前页面已有素材，已保留原稿' : '找不到视频上传框');
+  ctx._selected = true;
+  ctx.onSelect?.();
+  await setFiles(ctx.tabId, input, [ctx.video]);
+  ctx.log('已选择视频，正在上传');
+}
 
-    // 每次输入前确保光标在编辑器末尾、且与前一个蓝字标签隔开一个空格
-    if (editorExpr) {
-      await evaluate(ctx.tabId, `(()=>{
-        const e = ${editorExpr};
-        if (!e) return false;
-        e.focus();
-        const s = getSelection();
-        s.selectAllChildren(e);
-        s.collapseToEnd();
-        return true;
-      })()`).catch(() => {});
-      await sleep(120);
+export function review(ctx, msg) {
+  if (ctx.review) ctx.review(msg);
+  else ctx.note(msg);
+}
+
+// Wait on the observable control instead of a fixed sleep. Surface a real
+// rejection as soon as the platform reports it, even before a form appears.
+export async function waitForForm(ctx, condition, timeout = 50000) {
+  const status = ctx.uploadProbe || '({})';
+  const start=Date.now();
+  let limit=start+timeout, progress='', last=start;
+  // Some large uploads reveal the form only after processing. An active
+  // transfer extends the wait, without selecting the file a second time.
+  while (Date.now()<limit) {
+    const result=await evaluate(ctx.tabId, `(()=>{const r=${status};if(r.error)return r;return (${condition})?{ready:true}:r})()`)
+      .catch(err=>{if (/已离开原平台|找不到标签页|无效的本机/.test(err.message)) throw err;return null;});
+    if (result?.error) throw new Error(result.error);
+    if (result?.ready) { ctx.onForm?.(); return; }
+    if (result?.progress) {
+      if (progress!==result.progress) {
+        progress=result.progress; last=Date.now();
+        limit=Math.min(start+7200000,Math.max(limit,last+300000));
+        ctx.onProgress?.(progress);
+      } else if (Date.now()-last>90000 && progress!=='100%') ctx.onStall?.();
     }
-
-    const beforeCount = countExpr
-      ? Number(await evaluate(ctx.tabId, countExpr).catch(() => 0))
-      : -1;
-
-    // 先单独输入 # 触发 Tiptap / Slate 话题联想状态，再输入话题词（部分编辑器一次性粘贴 #xxx 不会触发 mention 插件）
-    await insertText(ctx.tabId, '#');
-    await sleep(140);
-    await insertText(ctx.tabId, t);
-
-    // 联想列表会滞后刷新：最多等 5 秒，前 2.25 秒找忽略大小写完全同名，之后允许匹配前缀/包含项或首个联想项
-    // realClick：抖音的联想项只认真实鼠标点击
-    let hit = 'none';
-    const matchExpr = (allowFuzzy) => `(()=>{
-      const want = ${JSON.stringify(t)}.toLowerCase();
-      const it = (${itemsExpr}).filter(e => e && e.getClientRects().length);
-      const norm = (e) => (e.innerText || e.textContent || '').split('\\n')[0].trim().replace(/^#+/, '').trim().toLowerCase();
-      let h = it.find(e => norm(e) === want);
-      if (!h && ${allowFuzzy ? 'true' : 'false'}) {
-        h = it.find(e => norm(e).startsWith(want) || norm(e).includes(want)) || it[0] || null;
-      }
-      return h || null;
-    })()`;
-
-    for (let i = 0; i < 20 && hit !== 'picked'; i++) {
-      await sleep(250);
-      const allowFuzzy = i >= 9;
-      const status = await evaluate(ctx.tabId, `(()=>{
-        const h = ${matchExpr(allowFuzzy)};
-        if (h) {
-          if (${realClick ? 'true' : 'false'}) return 'found';
-          for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            h.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window }));
-          }
-          return 'clicked';
-        }
-        const cnt = (${itemsExpr}).filter(e => e && e.getClientRects().length).length;
-        return cnt ? 'nomatch' : 'none';
-      })()`).catch(() => 'none');
-
-      if (status === 'found') {
-        hit = (await click(ctx.tabId, matchExpr(allowFuzzy))) ? 'clicked' : 'none';
-      } else if (status === 'clicked') {
-        hit = 'clicked';
-      } else {
-        hit = status;
-      }
-
-      if (hit === 'clicked') {
-        await sleep(280);
-        if (countExpr && beforeCount >= 0) {
-          const afterCount = Number(await evaluate(ctx.tabId, countExpr).catch(() => beforeCount));
-          if (afterCount > beforeCount) {
-            hit = 'picked';
-          } else {
-            // 合成点击没触发转化时，补一次真实鼠标点击 + Enter 兜底
-            await click(ctx.tabId, matchExpr(allowFuzzy)).catch(() => false);
-            await sleep(280);
-            const after2 = Number(await evaluate(ctx.tabId, countExpr).catch(() => beforeCount));
-            if (after2 > beforeCount) {
-              hit = 'picked';
-            } else {
-              await pressKey(ctx.tabId, 'Enter').catch(() => {});
-              await sleep(250);
-              const after3 = Number(await evaluate(ctx.tabId, countExpr).catch(() => beforeCount));
-              hit = after3 > beforeCount ? 'picked' : 'nomatch';
-            }
-          }
-        } else {
-          hit = 'picked';
-        }
-      }
-    }
-
-    if (hit === 'picked') {
-      picked.push(t);
-      await sleep(320);
-      // 确保话题节点后留有空格分隔，避免下一个 # 粘连在上一个话题节点上无法触发联想
-      await insertText(ctx.tabId, ' ');
-      await sleep(180);
-    } else {
-      plain.push(t);
-      // 用真实 Escape 键关闭残留的联想弹窗，再补空格避免和下一个话题粘连
-      await pressKey(ctx.tabId, 'Escape').catch(() => {});
-      await sleep(150);
-      await insertText(ctx.tabId, ' ');
-      await sleep(220);
-    }
+    await sleep(Date.now()-start<8000?250:1200);
   }
-  if (plain.length) ctx.note(`没有匹配到联想话题，保留为普通文字：${plain.join('、')}`);
+  throw new Error('已选择视频，但页面还没有出现表单，请检查当前页');
+}
+
+export async function beginBody(ctx, editor, text) {
+  // Douyin uses a zero-width space as its empty line. Never replace a real draft.
+  const raw = await evaluate(ctx.tabId, `(${editor})?.innerText?.trim() || ''`);
+  const old = /^[\s\u200b\ufeff]*$/.test(raw) ? '' : raw;
+  if (old && old !== text.trim()) throw new Error('编辑器已有正文，已保留原稿，请在页面核对');
+  if (!await focusEnd(ctx.tabId, editor)) throw new Error('正文输入框未就绪');
+  return !old;
+}
+
+// Never click an unrelated suggestion. Only an exact result with a real topic
+// node counts as a recognized hashtag. Limit the entire wait when offline.
+export async function pickTopics(ctx, topics, itemsExpr, { editorExpr = '', countExpr = '', loadingExpr = '' } = {}) {
+  const picked = [], plain = [];
+  const end = Date.now() + 7000;
+  for (const t of [...new Set(topics.map(s => String(s || '').replace(/^#+/, '').trim()).filter(Boolean))]) {
+    if (editorExpr && !await focusEnd(ctx.tabId, editorExpr)) throw new Error('话题输入框已离开');
+    const before = countExpr ? Number(await evaluate(ctx.tabId, countExpr)) : 0;
+    await insertText(ctx.tabId, '#');
+    await sleep(70);
+    await insertText(ctx.tabId, t);
+    const exact = `(()=>{const want=${JSON.stringify(t.toLowerCase())};
+      return (${itemsExpr}).find(e=>e?.getClientRects().length &&
+        (e.innerText||e.textContent||'').split('\\n')[0].trim().replace(/^#+/,'').trim().toLowerCase()===want)||null})()`;
+    let exists = await waitFor(ctx.tabId, `!!(${exact})`, Math.max(120, Math.min(1800, end - Date.now())), 110);
+    // A slow response should not turn a real XHS topic into plain text.
+    // Finish immediately on an exact hit or once the loading row goes away.
+    if (!exists && loadingExpr && await evaluate(ctx.tabId, loadingExpr)) {
+      await waitFor(ctx.tabId, `!!(${exact}) || !(${loadingExpr})`, 24000, 240);
+      exists = await evaluate(ctx.tabId, `!!(${exact})`);
+    }
+    const clicked = exists && await click(ctx.tabId, exact);
+    const recognized = clicked && countExpr && await waitFor(ctx.tabId, `(${countExpr})>${before}`, 800, 100);
+    if (recognized) picked.push(t);
+    else {
+      plain.push(t);
+      await pressKey(ctx.tabId, 'Escape');
+    }
+    if (editorExpr) await focusEnd(ctx.tabId, editorExpr);
+    await insertText(ctx.tabId, ' ');
+  }
+  if (plain.length) review(ctx, `请核对话题是否被识别 · ${plain.join('、')}`);
   return picked;
 }
 

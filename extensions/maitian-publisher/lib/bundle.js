@@ -48,7 +48,7 @@ export function validate(b, files = null) {
     if (!spec) { warnings.push(`未知平台 ${id}，会跳过`); continue; }
     const tag = spec.name;
     if (p.skip) { warnings.push(`${tag}：跳过（${p.skip}）`); continue; }
-    for (const c of p.covers || []) if (!(b.covers || {})[c]) errors.push(`${tag}：封面 ${c} 没有在 covers 里定义`);
+    for (const c of p.covers || []) if (!(b.covers || {})[p.coverKeys?.[c] || c]) errors.push(`${tag}：封面 ${c} 没有在 covers 里定义`);
     if (p.video && !has(p.video)) errors.push(`${tag}：找不到这个平台单独指定的视频 ${p.video}`);
     for (const [f, [min, max]] of Object.entries(spec.fields)) {
       const n = len(p[f]);

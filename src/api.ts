@@ -7,35 +7,69 @@ import type {
   MaitianValidationResult, MaitianBundleSummary, MaitianOpenPublishResult,
   MaitianAnalyticsPayload, MaitianCollectAnalyticsResult,
 } from './types';
+import type { RedactionReport, rulesSummary } from '../server/services/redaction-gateway';
+import type { Group } from '../server/services/redaction/rules';
+export type RuleSummary = ReturnType<typeof rulesSummary>;
 
 const API_BASE = '/api';
 let cachedAuthToken: string | null = null;
+let gatewayAvailable = false;
+let maitianAvailable = false;
+let lastHandshakeAt = 0;
+const missingGateway = () => new Error('当前本机服务未加载脱敏网关，已停止输出。请重启工作台服务后重试。');
 
 async function getSessionToken(): Promise<string> {
   if (cachedAuthToken) return cachedAuthToken;
   try {
-    const res = await window.fetch(`${API_BASE}/auth/token`);
+    const res = await window.fetch(`${API_BASE}/auth/token`, { cache: 'no-store', redirect: 'error' });
     if (res.ok) {
       const data = await res.json();
-      if (data.token) return (cachedAuthToken = data.token);
+      if (data.token) {
+        lastHandshakeAt = Date.now();
+        gatewayAvailable = data.redactionGateway === 1;
+        maitianAvailable = data.maitianFlow === 2;
+        return (cachedAuthToken = data.token);
+      }
     }
   } catch {}
   return '';
 }
 
-async function request(url: string, init?: RequestInit): Promise<Response> {
+const outboundPath = /^\/api\/(?:publish\/|handoff\/export|sources\/[^/]+\/handoff|maitian\/(?:bundles\/(?:export|preview-cover|copy)|publish\/(?:open|autofill|release))|factory\/|matrix\/|video\/|twitter\/|copywriting\/|media\/tts|mobile-gateway\/cloud\/push|sync\/five-platforms\/run)/;
+
+export async function request(url: string, init?: RequestInit): Promise<Response> {
   const method = (init?.method || 'GET').toUpperCase();
-  if (!['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) return window.fetch(url, init);
   const headers = new Headers(init?.headers || {});
+  // The local service can keep running across a frontend build. Verify the
+  // gateway version before exports and operations that can send content.
+  if (!url.startsWith('/api/')) throw new Error('请求地址无效。');
+  const guarded = /^\/api\/(?:export|redaction)\//.test(url) || (method !== 'GET' && (
+    outboundPath.test(url) || (/^\/api\/(?:projects|posts)(?:\/|$)/.test(url) &&
+      /"status"\s*:\s*"(?:ready|published)"/.test(String(init?.body)))
+  ));
+  if (method === 'GET' && !guarded && !headers.has('x-redaction-confirm')) return window.fetch(url, init);
+  // This tab may have outlived a server upgrade. Re-check a cached legacy
+  // handshake, while retaining the fail-closed gateway for all outputs.
+  const needsMaitian = guarded && url.startsWith('/api/maitian/');
+  const checkMaitian = () => {
+    if (needsMaitian && !maitianAvailable) throw new Error('麦田分发服务尚未更新，请在原项目执行 npm run deploy:local 后刷新。');
+  };
+  if (guarded && cachedAuthToken && (!gatewayAvailable || (needsMaitian && !maitianAvailable))
+      && Date.now() - lastHandshakeAt >= 2000) cachedAuthToken = null;
   const token = await getSessionToken();
+  if (guarded && (!token || !gatewayAvailable)) throw missingGateway();
+  checkMaitian();
   if (token) headers.set('x-workbench-token', token);
-  const res = await window.fetch(url, { ...init, headers });
+  const res = await window.fetch(url, { ...init, redirect: 'error', headers });
   if (res.status === 401 && cachedAuthToken) {
     cachedAuthToken = null;
+    gatewayAvailable = false;
     const fresh = await getSessionToken();
+    if (guarded && (!fresh || !gatewayAvailable)) throw missingGateway();
+    checkMaitian();
     if (fresh) {
       headers.set('x-workbench-token', fresh);
-      return window.fetch(url, { ...init, headers });
+      return window.fetch(url, { ...init, redirect: 'error', headers });
     }
   }
   return res;
@@ -51,9 +85,14 @@ async function call<T>(path: string, opts?: { method?: string; body?: unknown; e
   if (!res.ok) {
     if (opts?.fallback !== undefined) return opts.fallback;
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || opts?.errMsg || `请求失败 (${res.status})`);
+    throw Object.assign(new Error(err.error || err.message || opts?.errMsg || `请求失败 (${res.status})`), { code: err.code });
   }
   return res.json();
+}
+
+export function localJson<T>(url: string, method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: unknown): Promise<T> {
+  if (!url.startsWith('/api/')) throw new Error('请求地址无效。');
+  return call<T>(url.slice(API_BASE.length), { method, body });
 }
 
 const get = <T>(p: string, errMsg?: string) => call<T>(p, { errMsg });
@@ -63,7 +102,42 @@ const put = <T>(p: string, body?: unknown, errMsg?: string) => call<T>(p, { meth
 const del = <T>(p: string, errMsg?: string) => call<T>(p, { method: 'DELETE', errMsg });
 const qPort = (p?: number) => (p ? `?cdpPort=${encodeURIComponent(String(p))}` : '');
 
+function saveDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  Object.assign(document.createElement('a'), { href: url, download: filename }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function checkedTexts(texts: string[], channel: 'clipboard' | 'share' | 'download' = 'clipboard') {
+  const result = await post<{ texts: string[] }>('/redaction/release', { texts, channel });
+  if (result.texts?.length !== texts.length || result.texts.some(s => typeof s !== 'string')) throw new Error('脱敏复核未完成，已停止输出。');
+  return result.texts;
+}
+export async function copyChecked(text: string) {
+  const [safe] = await checkedTexts([text]);
+  await navigator.clipboard.writeText(safe);
+}
+export async function downloadChecked(text: string, name: string) {
+  const [safe, filename] = await checkedTexts([text, name], 'download');
+  saveDownload(new Blob([safe], { type: 'text/markdown;charset=utf-8' }), filename);
+}
+export async function downloadExport(url: string, filename: string, confirmed = false) {
+  if (!url.startsWith('/api/export/')) throw new Error('导出地址无效');
+  const res = await request(url, { headers: confirmed ? { 'x-redaction-confirm': 'anonymize' } : {} });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw Object.assign(new Error(err.error || '导出失败'), { code: err.code });
+  }
+  if (res.headers.get('x-redaction-checked') !== '1') throw missingGateway();
+  saveDownload(await res.blob(), filename);
+}
+
 export const api = {
+  scanRedaction: (text: string) => post<RedactionReport>('/redaction/scan', { text }),
+  anonymize: (text: string) => post<RedactionReport>('/redaction/anonymize', { text }),
+  redactionRules: () => get<RuleSummary>('/redaction/rules'),
+  editRedactionRules: (change: { action: 'add' | 'remove'; version: string; group: Group; word?: string; index?: number }) =>
+    put<RuleSummary>('/redaction/rules', change),
   getSettings: () => get<PublicSettings>('/settings'),
   updateSettings: (s: Partial<Settings>) => post<PublicSettings>('/settings', s),
   getHealth: () => get<{ status: string; version: string; time: string; loopbackOnly: boolean }>('/health'),
@@ -83,6 +157,21 @@ export const api = {
   getReceipt: (importId: string) => get<ImportReceipt>(`/receipts/${importId}`, '获取回执失败'),
   getReceipts: () => call<ImportReceipt[]>('/receipts', { fallback: [] }),
 
+  async uploadVideo(file: File, bundle?: MaitianBundleSummary) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!file.size || !/^(mp4|mov|mkv|webm)$/.test(ext)) throw new Error('请选择 MP4、MOV、MKV 或 WebM 文件。');
+    const query = new URLSearchParams({ ext });
+    if (bundle) {
+      query.set('bundle', bundle.bundleDir.split('/').pop()!);
+      query.set('version', bundle.updatedAt);
+    }
+    const response = await request('/api/media/video?' + query.toString(), {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.success) throw new Error(result.error || '视频接收失败，请检查本机工作台连接。');
+    return result;
+  },
   uploadMedia: (filename: string, data: string, type?: 'image' | 'video') => post<any>('/media/upload', { filename, data, type }, '上传素材失败'),
   composeImagesToVideo: (options: { imagePaths: string[]; durationPerImage?: number; musicPath?: string; outputFileName?: string }) =>
     post<any>('/media/image-combo', options),
@@ -199,15 +288,19 @@ export const api = {
     post<any>('/twitter/sync-external/run', options || {}, '同步站外已发 X 推文失败'),
 
   getMaitianStatus: (cdpPort?: number) => get<MaitianRuntimeStatus>(`/maitian/status${qPort(cdpPort)}`, '获取麦田运行状态失败'),
-  launchMaitianChrome: (options?: { cdpPort?: number; openLoginTabs?: boolean; urls?: string[] }) =>
+  launchMaitianChrome: (options?: { cdpPort?: number; openLoginTabs?: boolean; loginPlatforms?: string[]; urls?: string[] }) =>
     post<MaitianLaunchChromeResult>('/maitian/chrome/launch', options || {}, '启动麦田专用 Chrome 失败'),
-  getMaitianChromeLogins: (cdpPort?: number) => get<MaitianLoginStatesResponse>(`/maitian/chrome/logins${qPort(cdpPort)}`, '检测平台登录态失败'),
+  getMaitianChromeLogins: (cdpPort?: number, platforms?: string[]) => {
+    const params = new URLSearchParams(qPort(cdpPort));
+    if (platforms?.length) params.set('platforms', platforms.join(','));
+    return get<MaitianLoginStatesResponse>('/maitian/chrome/logins?' + params, '检测平台登录态失败');
+  },
   validateMaitianBundle: (payload: Record<string, any>) => post<MaitianValidationResult>('/maitian/bundles/validate', payload, '麦田合规校验失败'),
   async getMaitianBundles(): Promise<MaitianBundleSummary[]> {
-    const data = await call<any>('/maitian/bundles', { fallback: [] });
+    const data = await call<any>('/maitian/bundles', { errMsg: '读取本机工程包失败。' });
     return Array.isArray(data) ? data : Array.isArray(data?.bundles) ? data.bundles : [];
   },
-  exportMaitianBundle: (options: { projectId: string; schedule?: string; episode?: number; requiredTags?: string[]; platforms?: string[] }) =>
+  exportMaitianBundle: (options: { projectId: string; expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[]; platforms?: string[]; redactionConfirmed?: boolean }) =>
     post<MaitianBundleSummary>('/maitian/bundles/export', options, '编译麦田发布工程包失败'),
   openMaitianPublishTabs: (options: { bundleDir: string; platforms?: string[]; cdpPort?: number }) =>
     post<MaitianOpenPublishResult>('/maitian/publish/open', options, '拉起平台上传页面失败'),

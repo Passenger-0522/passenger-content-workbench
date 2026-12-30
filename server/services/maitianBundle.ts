@@ -3,6 +3,12 @@ import path from 'path';
 import { execFileSync } from 'child_process';
 import { db, getDataDir, type PlatformVariant, type VariantCover } from '../db.js';
 import { getFfmpegPath } from './video.js';
+import { extractCoverFrame, makeCovers, type CoverInput } from './maitianCovers.js';
+import { coverKey } from '../../src/maitian.js';
+import { assetSource, writeVideo } from './redaction/media.js';
+import { bundleConfig, bundleDirectory, bundlePath, bundleVersion, stageBundle } from './redaction/bundle.js';
+import { release } from './redaction/policy.js';
+import { PrivacyError } from './redaction-gateway.js';
 
 export interface MaitianPlatformSpec {
   name: string;
@@ -17,6 +23,7 @@ export interface MaitianPlatformSpec {
 }
 
 export const PLATFORMS: Record<string, MaitianPlatformSpec> = {
+  gzh: { name: '公众号', fields: { title: [1, 64], body: [1, 200000] }, links: true },
   bilibili: { name: 'B 站', fields: { title: [1, 80], desc: [0, 2000] }, tags: { max: 10, each: 20 }, links: true },
   xhs: { name: '小红书', fields: { title: [1, 20], body: [1, 1000] }, topics: true, links: false },
   douyin: { name: '抖音', fields: { title: [1, 30], body: [0, 1000] }, topics: true, maxTopics: 5, links: false },
@@ -27,6 +34,7 @@ export const PLATFORMS: Record<string, MaitianPlatformSpec> = {
 };
 
 const PLATFORM_ALIASES: Record<string, string> = {
+  gzh: 'gzh', 公众号: 'gzh', wechat: 'gzh', mp: 'gzh',
   bilibili: 'bilibili', b站: 'bilibili', xhs: 'xhs', xiaohongshu: 'xhs', 小红书: 'xhs',
   douyin: 'douyin', 抖音: 'douyin', channels: 'channels', wechat_channels: 'channels', 视频号: 'channels',
   youtube: 'youtube', yt: 'youtube', x: 'x', twitter: 'x', instagram: 'instagram', ig: 'instagram',
@@ -65,10 +73,11 @@ export interface MaitianPlatformCopyInput {
 
 export interface MaitianBundleValidationResult { valid: boolean; errors: string[]; warnings: string[]; }
 export interface MaitianPlatformValidationResult extends MaitianBundleValidationResult { xCharWeight?: number; }
-export interface ExportMaitianBundleOptions { schedule?: string; episode?: number; requiredTags?: string[] | string; platforms?: string[]; }
+export interface ExportMaitianBundleOptions { expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[] | string; platforms?: string[]; redactionConfirmed?: boolean; }
 
 export interface MaitianPublishJson {
   version: 1; id: string; episode?: number; name: string; source_backup: string; video: string | null;
+  articleDraft?: { title: string; body: string; covers: string[] }; sourceUpdatedAt?: string; coverFromVideo?: boolean;
   durationSec?: number; requiredTags: string[]; schedule?: string; covers: Record<string, string>; platforms: Record<string, any>;
 }
 
@@ -89,12 +98,23 @@ function validatePlatformEntryInternal(
 ): MaitianPlatformValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const spec = PLATFORMS[id];
+  const spec = Object.hasOwn(PLATFORMS, id) ? PLATFORMS[id] : undefined;
   if (!spec) return { valid: true, errors, warnings: [`未知平台 ${id}，会跳过`] };
 
   const tag = spec.name;
   if (entry.skip) return { valid: true, errors, warnings: [`${tag}：跳过（${entry.skip}）`] };
 
+  // A malformed field in a hand-edited v1 platform must not stop the
+  // remaining editors or hide the whole package from the workbench.
+  for (const key of Object.keys(spec.fields)) {
+    if (entry[key] != null && typeof entry[key] !== 'string') errors.push(`${tag}：${key} 需要是文本，请在预览里调整文案`);
+  }
+  for (const key of ['topics', 'tags']) {
+    if (entry[key] != null && (!Array.isArray(entry[key]) || entry[key].some((t: unknown) => typeof t !== 'string'))) {
+      errors.push(`${tag}：${key} 需要是文字列表，请在预览里调整标签`);
+    }
+  }
+  if (errors.length) return { valid: false, errors, warnings };
   const hasBodyLike = ['body', 'desc', 'text', 'caption'].some(k => entry[k] !== undefined);
   for (const [f, [min, max]] of Object.entries(spec.fields)) {
     const rawVal = entry[f];
@@ -168,7 +188,8 @@ export function validateMaitianPlatformCopy(platform: string, input: MaitianPlat
 
   const cleanList = (arr?: string[]) => Array.isArray(arr) ? arr.map(s => String(s).replace(/^#+/, '').trim()).filter(Boolean) : undefined;
   const entry: Record<string, any> = { mode: input.mode, article: input.article };
-  if (id === 'xhs' || id === 'douyin') Object.assign(entry, { title: input.title, body: input.body ?? input.content ?? input.desc ?? input.text, topics: cleanList(input.topics ?? input.tags) });
+  if (id === 'gzh') Object.assign(entry, { title: input.title, body: input.body ?? input.content ?? input.desc ?? input.text });
+  else if (id === 'xhs' || id === 'douyin') Object.assign(entry, { title: input.title, body: input.body ?? input.content ?? input.desc ?? input.text, topics: cleanList(input.topics ?? input.tags) });
   else if (id === 'channels') Object.assign(entry, { shortTitle: input.shortTitle ?? input.title, body: input.body ?? input.desc ?? input.content ?? input.text, topics: cleanList(input.topics ?? input.tags) });
   else if (id === 'bilibili' || id === 'youtube') Object.assign(entry, { title: input.title, desc: input.desc ?? input.body ?? input.content ?? input.text, tags: cleanList(input.tags ?? input.topics) });
   else if (id === 'x') entry.text = input.text ?? input.content ?? input.body ?? input.desc ?? '';
@@ -197,16 +218,21 @@ export function validateMaitianBundleObject(publishJson: any, existingFiles?: Se
     else if (t > now + 14 * 86400e3) errors.push(`定时发布最多 14 天以内：${publishJson.schedule}`);
   }
 
-  for (const [rawId, p] of Object.entries<any>(publishJson.platforms || {})) {
-    if (!p || typeof p !== 'object') continue;
+  if (publishJson.requiredTags != null && (!Array.isArray(publishJson.requiredTags) ||
+      publishJson.requiredTags.some((t: unknown) => typeof t !== 'string'))) errors.push('必填标签需要是文字列表');
+  const variants = publishJson.articleDraft ? { ...publishJson.platforms, gzh: publishJson.articleDraft } : publishJson.platforms;
+  for (const [rawId, p] of Object.entries<any>(variants || {})) {
     const id = normalizeMaitianPlatform(rawId);
-    const spec = PLATFORMS[id];
+    const spec = Object.hasOwn(PLATFORMS, id) ? PLATFORMS[id] : undefined;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) { errors.push(`${spec?.name || id}：平台内容格式有误`); continue; }
     if (!spec) { warnings.push(`未知平台 ${rawId}，会跳过`); continue; }
     if (p.skip) { warnings.push(`${spec.name}：跳过（${p.skip}）`); continue; }
-    for (const c of p.covers || []) if (!(publishJson.covers || {})[c]) errors.push(`${spec.name}：封面 ${c} 没有在 covers 里定义`);
+    if (p.covers != null && (!Array.isArray(p.covers) || p.covers.some((c: unknown) => typeof c !== 'string'))) {
+      errors.push(`${spec.name}：封面列表格式有误`);
+    } else for (const c of p.covers || []) if (!(publishJson.covers || {})[coverKey(p, c)]) errors.push(`${spec.name}：封面 ${c} 没有在 covers 里定义`);
     if (p.video && !has(p.video)) errors.push(`${spec.name}：找不到这个平台单独指定的视频 ${p.video}`);
     const res = validatePlatformEntryInternal(id, p, {
-      strictMissingFields: true, requiredTags: publishJson.requiredTags, schedule: publishJson.schedule, durationSec: publishJson.durationSec,
+      strictMissingFields: true, requiredTags: Array.isArray(publishJson.requiredTags) ? publishJson.requiredTags : undefined, schedule: publishJson.schedule, durationSec: publishJson.durationSec,
     });
     errors.push(...res.errors);
     warnings.push(...res.warnings);
@@ -257,15 +283,21 @@ function resolveWorkbenchAssetToDisk(rawUrlOrPath?: string | null): string | nul
     ['/api/assets/incoming/', path.join(dataDir, 'incoming')],
   ] as const) {
     if (cleaned.startsWith(prefix)) {
-      const target = path.resolve(base, decodeURIComponent(cleaned.slice(prefix.length)));
-      return isSafeSubPath(base, target) && isExistingFile(target) ? target : null;
+      let relative: string;
+      try { relative = decodeURIComponent(cleaned.slice(prefix.length)); }
+      catch { throw new PrivacyError('素材地址无效。', 422); }
+      const target = path.resolve(base, relative);
+      if (relative.includes('\0') || relative.includes('\\') || relative.split('/').some(part => part === '..') ||
+          path.isAbsolute(relative) || !isSafeSubPath(base, target)) throw new PrivacyError('素材地址不安全。', 403);
+      if (!isExistingFile(target)) throw new PrivacyError('引用的工作台素材不存在。', 422);
+      return assetSource(target);
     }
   }
   if (/^https?:\/\//i.test(cleaned) || cleaned.startsWith('data:')) return null;
-  if (path.isAbsolute(cleaned)) return isExistingFile(cleaned) ? cleaned : null;
+  if (path.isAbsolute(cleaned)) return isExistingFile(cleaned) ? assetSource(path.resolve(cleaned)) : null;
   for (const root of [dataDir, process.cwd()]) {
     const target = path.resolve(root, cleaned);
-    if (isSafeSubPath(root, target) && isExistingFile(target)) return target;
+    if (isSafeSubPath(root, target) && isExistingFile(target)) return assetSource(target);
   }
   return null;
 }
@@ -311,7 +343,7 @@ function walkRelativeFiles(rootDir: string): Set<string> {
   return files;
 }
 
-function probeVideoDurationSec(videoPath: string, ffmpegPath: string | null): number | undefined {
+export function probeVideoDurationSec(videoPath: string, ffmpegPath: string | null): number | undefined {
   const bins = [...(ffmpegPath ? [path.join(path.dirname(ffmpegPath), 'ffprobe')].filter(p => fs.existsSync(p)) : []), '/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', 'ffprobe'];
   for (const bin of bins) {
     try {
@@ -334,7 +366,7 @@ function classifyCoverBucket(cover: VariantCover): '3x4' | '4x3' | '16x9' | null
   return null;
 }
 
-function buildSourceMarkdown(params: { title: string; episode?: number; schedule?: string; hasVideo: boolean; platforms: Record<string, any> }): string {
+export function buildSourceMarkdown(params: { title: string; episode?: number; schedule?: string; hasVideo: boolean; platforms: Record<string, any>; wechat?: { title: string; body: string } }): string {
   const lines: string[] = [`# ${params.title}`, ''];
   if (params.episode) lines.push(`> 序号：${params.episode}`);
   if (params.schedule) lines.push(`> 定时发布：${params.schedule}`);
@@ -343,6 +375,7 @@ function buildSourceMarkdown(params: { title: string; episode?: number; schedule
 
   const p = params.platforms;
   const hashLine = (arr?: string[]) => (arr?.length ? [arr.map(t => `#${t}`).join(' ')] : []);
+  if (params.wechat) lines.push('## 公众号（手动发布）', '', '### ' + params.wechat.title, '', params.wechat.body, '');
   const sections: Array<[any, string, () => string[]]> = [
     [p.bilibili, '## 三、B站', () => ['**标题：**', p.bilibili.title || '', '**简介：**', p.bilibili.desc || '', '**标签：**', (p.bilibili.tags || []).map((t: string) => `#${t}`).join(' ')]],
     [p.xhs, '## 四、小红书', () => ['**标题：**', p.xhs.title || '', '**正文：**', p.xhs.body || '', ...hashLine(p.xhs.topics)]],
@@ -369,156 +402,182 @@ function validateWithFaststart(publishJson: MaitianPublishJson, bundleDir: strin
 }
 
 /** Exports a Workbench ContentProject into `<dataDir>/maitian-bundles/<projectId>/` (v1 bundle). */
-export function exportProjectToMaitianBundle(projectId: string, options: ExportMaitianBundleOptions = {}): MaitianExportResult {
+export function exportProjectToMaitianBundle(
+  projectId: string,
+  options: ExportMaitianBundleOptions = {},
+  batch?: { title: string; variantIds: Set<string> },
+): MaitianExportResult {
   if (!projectId || typeof projectId !== 'string' || /[/\\]|\.\./.test(projectId)) {
     throw Object.assign(new Error(`Invalid projectId: ${projectId}`), { statusCode: 400 });
   }
-  const proj = db.getProject(projectId);
-  if (!proj) throw Object.assign(new Error(`未找到对应的内容项目: ${projectId}`), { statusCode: 404 });
-
-  const bundlesRoot = path.join(getDataDir(), 'maitian-bundles');
-  const bundleDir = path.resolve(bundlesRoot, projectId);
-  if (!bundleDir.startsWith(path.resolve(bundlesRoot) + path.sep)) throw new Error('Forbidden bundle path');
-  fs.mkdirSync(path.join(bundleDir, '封面'), { recursive: true });
-
-  const ffmpeg = getFfmpegPath();
-  const variants: PlatformVariant[] = Array.isArray(proj.variants) ? proj.variants : [];
-
-  // 1. Resolve & faststart-remux video
-  const resolvedVideo = [proj.baseVideo?.path, proj.baseVideo?.url, ...variants.flatMap(v => [v.videoPath, v.videoUrl])]
-    .map(resolveWorkbenchAssetToDisk).find(Boolean) || null;
-  const targetVideo = path.join(bundleDir, '成片.mp4');
-  if (resolvedVideo) {
-    let remuxed = false;
-    if (ffmpeg) {
-      try {
-        execFileSync(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', resolvedVideo, '-c', 'copy', '-movflags', '+faststart', targetVideo], { stdio: 'pipe', timeout: 60000 });
-        remuxed = isNonEmptyFile(targetVideo);
-      } catch {}
-    }
-    if (!remuxed) fs.copyFileSync(resolvedVideo, targetVideo);
-  }
-  const hasVideo = isNonEmptyFile(targetVideo);
-  const durationSec = hasVideo ? probeVideoDurationSec(targetVideo, ffmpeg) || variants.find(v => typeof v.duration === 'number' && v.duration > 0)?.duration : undefined;
-
-  // 2. Resolve covers (3:4, 4:3, 16:9) + blurred 1920x1080 16:9 generation
-  const sourceCovers: Partial<Record<'3x4' | '4x3' | '16x9', string>> = {};
-  const exactRatios = new Set(['3:4', '4:3', '16:9', '3x4', '4x3', '16x9']);
-  for (const cov of variants.flatMap(v => v.covers || []).sort((a, b) => Number(!exactRatios.has(String(a.ratio || '').toLowerCase())) - Number(!exactRatios.has(String(b.ratio || '').toLowerCase())))) {
-    const diskPath = resolveWorkbenchAssetToDisk(cov.url);
-    const bucket = diskPath ? classifyCoverBucket(cov) : null;
-    if (diskPath && bucket && !sourceCovers[bucket]) sourceCovers[bucket] = diskPath;
-  }
-
-  const coversMap: Record<string, string> = {};
-  const coversCopied: string[] = [];
-  const copyOrConvert = (src: string, dest: string) => {
-    const [sExt, dExt] = [path.extname(src).toLowerCase(), path.extname(dest).toLowerCase()];
-    const same = sExt === dExt || (['.jpg', '.jpeg'].includes(sExt) && ['.jpg', '.jpeg'].includes(dExt));
-    if (!same && ffmpeg) {
-      try {
-        execFileSync(ffmpeg, ['-nostdin', '-v', 'error', '-y', '-i', src, '-frames:v', '1', dest], { stdio: 'pipe', timeout: 20000 });
-        if (isNonEmptyFile(dest)) return true;
-      } catch {}
-    }
-    fs.copyFileSync(src, dest);
-    return isNonEmptyFile(dest);
-  };
-  for (const [bucket, rel] of [['3x4', '封面/cover-3x4.png'], ['4x3', '封面/cover-4x3.png'], ['16x9', '封面/cover-16x9.jpg']] as const) {
-    if (sourceCovers[bucket] && copyOrConvert(sourceCovers[bucket]!, path.join(bundleDir, rel))) {
-      coversMap[bucket] = rel; coversCopied.push(rel);
-    }
-  }
-  if (!coversMap['16x9'] && (coversMap['4x3'] || coversMap['3x4']) && ffmpeg) {
-    const rel16x9 = '封面/cover-16x9.jpg', abs16x9 = path.join(bundleDir, rel16x9);
-    try {
-      execFileSync(ffmpeg, [
-        '-nostdin', '-v', 'error', '-y', '-i', path.join(bundleDir, coversMap['4x3'] || coversMap['3x4']),
-        '-filter_complex', '[0]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,boxblur=40:2,eq=brightness=-0.06[bg];[0]scale=-2:1080[fg];[bg][fg]overlay=(W-w)/2:0',
-        '-frames:v', '1', '-q:v', '3', abs16x9,
-      ], { stdio: 'pipe', timeout: 30000 });
-      if (isNonEmptyFile(abs16x9)) { coversMap['16x9'] = rel16x9; coversCopied.push(rel16x9); }
-    } catch {}
-  }
-
-  // 3. Map Workbench variants into Maitian v1 platforms
-  const pickCovers = (...keys: string[]) => keys.filter(k => Boolean(coversMap[k]));
+  const raw = db.getProject(projectId);
+  if (!raw) throw Object.assign(new Error('未找到对应的内容项目'), { statusCode: 404 });
+  if (options.expectedUpdatedAt && options.expectedUpdatedAt !== raw.updatedAt) throw new PrivacyError('项目已更新，请刷新后使用最新稿。', 409);
+  if (options.platforms && !options.platforms.length) throw new PrivacyError('请至少选择一个平台。', 400);
+  const destination = bundleDirectory(projectId);
+  const publishJsonPath = bundlePath(destination, 'publish.json');
+  const markdownPath = bundlePath(destination, '发布素材.md');
+  const previous = fs.existsSync(publishJsonPath) ? bundleConfig(destination) : null;
+  const skip = Object.fromEntries(Object.entries<any>(previous?.platforms || {}).filter(([, p]) => p?.skip).map(([k, p]) => [k, p.skip]));
+  // Only the server-side compiler may select a generated batch. The ordinary
+  // export endpoint keeps its original project scope and checks the raw title.
+  const allVariants = (raw.variants || []).filter(v => !batch || batch.variantIds.has(v.id));
   const requested = options.platforms?.length ? new Set(options.platforms.map(normalizeMaitianPlatform)) : null;
+  if (requested && [...requested].some(id => id !== 'gzh' && !Object.hasOwn(PLATFORMS, id))) {
+    throw new PrivacyError('工程包包含不支持的目标平台。', 400);
+  }
   const shouldInclude = (id: string, hasDirect: boolean) => (requested ? requested.has(id) : hasDirect);
-  const latestVar = (plat: PlatformVariant['platform']) =>
-    variants.filter(v => v.platform === plat).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
-
-  const [xhsVar, douyinVar, channelsVar, xVar, gzhVar] = (['xiaohongshu', 'douyin', 'channels', 'x', 'gzh'] as const).map(latestVar);
-  const revs = proj.masterDraft?.revisions || [];
-  const masterText = String((revs.find(r => r.rev === proj.masterDraft.currentRev) || revs[0])?.content || '').trim();
-  const platformsOut: Record<string, any> = {};
-
-  if (shouldInclude('bilibili', false)) {
-    const split = splitTrailingTopics((gzhVar?.content || masterText || '').trim());
-    platformsOut.bilibili = { covers: pickCovers('4x3'), title: sliceCp((gzhVar?.title || proj.title || '').trim(), 80), desc: sliceCp(split.body, 2000), tags: mergeTagsUnique(gzhVar?.tags, split.topics).slice(0, 10).map(t => sliceCp(t, 20)) };
-  }
-  if (shouldInclude('xhs', Boolean(xhsVar))) {
-    const split = splitTrailingTopics(xhsVar ? xhsVar.content || '' : masterText);
-    platformsOut.xhs = { covers: pickCovers('3x4'), title: xhsVar ? (xhsVar.title || proj.title || '').trim() : sliceCp((proj.title || '').trim(), 20), body: xhsVar ? split.body : sliceCp(split.body || proj.title || '', 980), topics: mergeTagsUnique(xhsVar?.tags, split.topics) };
-  }
-  if (shouldInclude('douyin', Boolean(douyinVar))) {
-    const split = splitTrailingTopics(douyinVar ? douyinVar.content || '' : masterText);
-    const topics = mergeTagsUnique(douyinVar?.tags, split.topics);
-    platformsOut.douyin = { covers: pickCovers('4x3', '3x4'), title: douyinVar ? (douyinVar.title || proj.title || '').trim() : sliceCp((proj.title || '').trim(), 30), body: douyinVar ? split.body : sliceCp(split.body, 980), topics: douyinVar ? topics : topics.slice(0, 5) };
-  }
-  if (shouldInclude('channels', Boolean(channelsVar))) {
-    const split = splitTrailingTopics(channelsVar ? channelsVar.content || '' : masterText);
-    let st = sliceCp((proj.title || '').trim(), 16);
-    if (codePointLen(st) > 0 && codePointLen(st) < 6) st = sliceCp(`${st}｜实测分享`, 16);
-    platformsOut.channels = { covers: pickCovers('4x3', '3x4'), shortTitle: channelsVar ? (channelsVar.title || proj.title || '').trim() : st, body: channelsVar ? split.body : sliceCp(split.body, 980), topics: mergeTagsUnique(channelsVar?.tags, split.topics) };
-  }
-  if (shouldInclude('youtube', false)) {
-    const split = splitTrailingTopics((gzhVar?.content || masterText || '').replace(/^>\s?/gm, '').replace(/[<>]/g, '').trim());
-    const tags: string[] = [];
-    for (const t of mergeTagsUnique(gzhVar?.tags, split.topics)) { if ([...tags, t].join(',').length > 500) break; tags.push(t); }
-    platformsOut.youtube = { covers: pickCovers('16x9'), title: sliceCp((gzhVar?.title || proj.title || '').replace(/[<>]/g, '').trim(), 100), desc: sliceCp(split.body, 5000), tags };
-  }
-  if (shouldInclude('x', Boolean(xVar))) {
-    platformsOut.x = { covers: [], text: (xVar ? xVar.content || (Array.isArray(xVar.threadPosts) ? xVar.threadPosts.join('\n\n') : '') || xVar.title : masterText || proj.title || '').trim() };
-  }
-  if (shouldInclude('instagram', false)) {
-    platformsOut.instagram = { covers: pickCovers('16x9', '4x3').slice(0, 1), caption: sliceCp((xhsVar?.content || xVar?.content || masterText || proj.title || '').trim(), 2200) };
-  }
-  if (!Object.keys(platformsOut).length) {
-    const fallbackText = (masterText || proj.title || '').trim();
-    const split = splitTrailingTopics(fallbackText);
-    platformsOut.x = { covers: [], text: fallbackText };
-    platformsOut.xhs = { covers: pickCovers('3x4'), title: sliceCp((proj.title || '未命名项目').trim(), 20), body: sliceCp(split.body || proj.title || '草稿内容', 980), topics: split.topics };
-  }
-
-  const requiredTags = (typeof options.requiredTags === 'string' ? options.requiredTags.split(/[,，\s]+/) : options.requiredTags || [])
-    .map(t => String(t).replace(/^#+/, '').trim()).filter(Boolean);
-  const schedule = normalizeScheduleInput(options.schedule);
-  const episode = typeof options.episode === 'number' && Number.isFinite(options.episode) && options.episode > 0 ? Math.floor(options.episode) : undefined;
-  const publishJsonPath = path.join(bundleDir, 'publish.json');
-  const markdownPath = path.join(bundleDir, '发布素材.md');
-
-  if (fs.existsSync(publishJsonPath)) {
-    try {
-      const prev = JSON.parse(fs.readFileSync(publishJsonPath, 'utf-8'));
-      for (const [k, prevPlat] of Object.entries<any>(prev?.platforms || {})) if (prevPlat?.skip && platformsOut[k]) platformsOut[k].skip = prevPlat.skip;
-    } catch {}
-  }
-
-  fs.writeFileSync(markdownPath, buildSourceMarkdown({ title: proj.title, episode, schedule, hasVideo, platforms: platformsOut }), 'utf-8');
-  const publishJson: MaitianPublishJson = {
-    version: 1, id: proj.id, ...(episode ? { episode } : {}), name: proj.title, source_backup: '发布素材.md',
-    video: hasVideo ? '成片.mp4' : null, ...(durationSec ? { durationSec } : {}), requiredTags,
-    ...(schedule ? { schedule } : {}), covers: coversMap, platforms: platformsOut,
+  const latest = (platform: PlatformVariant['platform']) => {
+    const v = allVariants.filter(v => v.platform === platform).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
+    return v && { id: v.id, title: v.title, content: v.content, threadPosts: v.threadPosts, tags: v.tags };
   };
-  fs.writeFileSync(publishJsonPath, JSON.stringify(publishJson, null, 2) + '\n', 'utf-8');
-
-  const validation = validateWithFaststart(publishJson, bundleDir, walkRelativeFiles(bundleDir), hasVideo ? '成片.mp4' : null);
-  return {
-    projectId: proj.id, projectTitle: proj.title, bundleDir, publishJsonPath, markdownPath, publishJson,
-    hasVideo, coversCopied, platforms: Object.keys(platformsOut), ...(schedule ? { schedule } : {}), ...(episode ? { episode } : {}),
-    validation, updatedAt: new Date().toISOString(),
+  const selected = {
+    xhs: shouldInclude('xhs', true) || requested?.has('instagram') ? latest('xiaohongshu') : undefined,
+    douyin: shouldInclude('douyin', true) ? latest('douyin') : undefined,
+    channels: shouldInclude('channels', true) ? latest('channels') : undefined,
+    x: shouldInclude('x', true) || requested?.has('instagram') ? latest('x') : undefined,
+    gzh: requested?.has('gzh') || requested?.has('youtube') || requested?.has('bilibili') ? latest('gzh') : undefined,
   };
+  const selectedIds = new Set(Object.values(selected).map(v => v?.id).filter(Boolean));
+  const variants = allVariants.filter(v => selectedIds.has(v.id));
+  const needsMaster = requested ? [...requested].some(k => {
+    if (k === 'instagram') return !selected.xhs?.content && !selected.x?.content;
+    if (k === 'youtube' || k === 'bilibili') return !selected.gzh?.content;
+    return !selected[k] || (!selected[k].content && !selected[k].threadPosts?.length);
+  }) : !Object.values(selected).some(Boolean);
+  const revs = raw.masterDraft.revisions;
+  const current = (revs.find(r => r.rev === raw.masterDraft.currentRev) || revs[0])?.content || '';
+  // Inspect full text BEFORE title/description truncation and before touching an old bundle.
+  const safe = release('bundle', {
+    id: raw.id, title: batch?.title ?? raw.title, selected, masterText: needsMaster ? current.trim() : '',
+    requiredTags: options.requiredTags, schedule: options.schedule, skip,
+  }, options.redactionConfirmed);
+  const { masterText, selected: { xhs: xhsVar, douyin: douyinVar, channels: channelsVar, x: xVar, gzh: gzhVar } } = safe;
+  const proj = { ...raw, title: safe.title };
+  return stageBundle(destination, bundleDir => {
+    fs.mkdirSync(bundlePath(bundleDir, '封面'), { recursive: true, mode: 0o700 });
+
+    const ffmpeg = getFfmpegPath();
+
+    const mediaIds = [...(requested || new Set(Object.keys(selected).filter(id => selected[id])))];
+    if (!mediaIds.length) mediaIds.push('xhs', 'x');
+    const videoFor = (id: string) => {
+      const owner = variants.find(v => v.id === selected[id]?.id);
+      return owner && [owner.videoPath, owner.videoUrl].map(resolveWorkbenchAssetToDisk).find(Boolean);
+    };
+    const useVideo = mediaIds.some(id => id !== 'gzh');
+    const resolvedVideo = useVideo ? [proj.baseVideo?.path, proj.baseVideo?.url].map(resolveWorkbenchAssetToDisk).find(Boolean)
+      || mediaIds.map(videoFor).find(Boolean) || null : null;
+    const targetVideo = path.join(bundleDir, '成片.mp4');
+    const videoCopies = new Map<string, string>();
+    if (resolvedVideo) {
+      writeVideo(resolvedVideo, targetVideo, ffmpeg);
+      videoCopies.set(resolvedVideo, '成片.mp4');
+    }
+    const hasVideo = Boolean(resolvedVideo && isNonEmptyFile(targetVideo));
+    const durationSec = hasVideo ? probeVideoDurationSec(targetVideo, ffmpeg) || variants.find(v => v.duration > 0)?.duration : undefined;
+    const inputs: CoverInput[] = [];
+    for (const v of variants) for (const cov of v.covers || []) {
+      if (cov.usage === 'body_image') continue;
+      const file = resolveWorkbenchAssetToDisk(cov.url);
+      if (file) inputs.push({ file, owner: normalizeMaitianPlatform(v.platform), preferred: classifyCoverBucket(cov) });
+    }
+    const extract = !inputs.length && hasVideo && mediaIds.some(id => id !== 'x');
+    const frame = path.join(bundleDir, '.frame.png');
+    if (extract) {
+      extractCoverFrame(targetVideo, durationSec || 0, frame, ffmpeg);
+      inputs.push({ file: frame, owner: 'frame' });
+    }
+    const { covers: coversMap, byPlatform } = makeCovers(bundleDir, inputs, mediaIds, ffmpeg);
+    if (extract) fs.rmSync(frame);
+    const coversCopied = Object.values(coversMap);
+
+    const platformsOut: Record<string, any> = {};
+
+    if (shouldInclude('bilibili', false)) {
+      const split = splitTrailingTopics((gzhVar?.content || masterText || '').trim());
+      platformsOut.bilibili = { title: sliceCp((gzhVar?.title || proj.title || '').trim(), 80), desc: sliceCp(split.body, 2000), tags: mergeTagsUnique(gzhVar?.tags, split.topics).slice(0, 10).map(t => sliceCp(t, 20)) };
+    }
+    if (shouldInclude('xhs', Boolean(xhsVar))) {
+      const split = splitTrailingTopics(xhsVar ? xhsVar.content || '' : masterText);
+      platformsOut.xhs = { title: xhsVar ? (xhsVar.title || proj.title || '').trim() : sliceCp((proj.title || '').trim(), 20), body: xhsVar ? split.body : sliceCp(split.body || proj.title || '', 980), topics: mergeTagsUnique(xhsVar?.tags, split.topics) };
+    }
+    if (shouldInclude('douyin', Boolean(douyinVar))) {
+      const split = splitTrailingTopics(douyinVar ? douyinVar.content || '' : masterText);
+      const topics = mergeTagsUnique(douyinVar?.tags, split.topics);
+      platformsOut.douyin = { title: douyinVar ? (douyinVar.title || proj.title || '').trim() : sliceCp((proj.title || '').trim(), 30), body: douyinVar ? split.body : sliceCp(split.body, 980), topics: douyinVar ? topics : topics.slice(0, 5) };
+    }
+    if (shouldInclude('channels', Boolean(channelsVar))) {
+      const split = splitTrailingTopics(channelsVar ? channelsVar.content || '' : masterText);
+      let st = sliceCp((proj.title || '').trim(), 16);
+      if (codePointLen(st) > 0 && codePointLen(st) < 6) st = sliceCp(`${st}｜实测分享`, 16);
+      platformsOut.channels = { shortTitle: channelsVar ? (channelsVar.title || proj.title || '').trim() : st, body: channelsVar ? split.body : sliceCp(split.body, 980), topics: mergeTagsUnique(channelsVar?.tags, split.topics) };
+    }
+    if (shouldInclude('youtube', false)) {
+      const split = splitTrailingTopics((gzhVar?.content || masterText || '').replace(/^>\s?/gm, '').replace(/[<>]/g, '').trim());
+      const tags: string[] = [];
+      for (const t of mergeTagsUnique(gzhVar?.tags, split.topics)) { if ([...tags, t].join(',').length > 500) break; tags.push(t); }
+      platformsOut.youtube = { title: sliceCp((gzhVar?.title || proj.title || '').replace(/[<>]/g, '').trim(), 100), desc: sliceCp(split.body, 5000), tags };
+    }
+    if (shouldInclude('x', Boolean(xVar))) {
+      platformsOut.x = { covers: [], text: (xVar ? xVar.content || (Array.isArray(xVar.threadPosts) ? xVar.threadPosts.join('\n\n') : '') || xVar.title : masterText || proj.title || '').trim() };
+    }
+    if (shouldInclude('instagram', false)) {
+      platformsOut.instagram = { caption: sliceCp((xhsVar?.content || xVar?.content || masterText || proj.title || '').trim(), 2200) };
+    }
+    const wechat = requested?.has('gzh')
+      ? { title: sliceCp(gzhVar?.title || proj.title, 64), body: gzhVar?.content || masterText, ...byPlatform.gzh } : undefined;
+    if (!Object.keys(platformsOut).length && !wechat) {
+      const fallbackText = (masterText || proj.title || '').trim();
+      const split = splitTrailingTopics(fallbackText);
+      platformsOut.x = { covers: [], text: fallbackText };
+      platformsOut.xhs = { title: sliceCp((proj.title || '未命名项目').trim(), 20), body: sliceCp(split.body || proj.title || '草稿内容', 980), topics: split.topics };
+    }
+
+    const requiredTags = (typeof safe.requiredTags === 'string' ? safe.requiredTags.split(/[,，\s]+/) : safe.requiredTags || [])
+      .map(t => String(t).replace(/^#+/, '').trim()).filter(Boolean);
+    for (const [id, entry] of Object.entries(platformsOut)) {
+      Object.assign(entry, byPlatform[id] || { covers: [] });
+      const src = videoFor(id);
+      if (src && src !== resolvedVideo) {
+        if (!videoCopies.has(src)) {
+          const rel = `成片-${id}.mp4`;
+          writeVideo(src, path.join(bundleDir, rel), ffmpeg);
+          videoCopies.set(src, rel);
+        }
+        entry.video = videoCopies.get(src);
+      }
+      for (const field of ['topics', 'tags']) {
+        if (Array.isArray(entry[field]) && requiredTags.length) {
+          const spec = PLATFORMS[id];
+          const limit = spec.maxTopics || spec.tags?.max || Infinity;
+          entry[field] = mergeTagsUnique(requiredTags, entry[field]).slice(0, Math.max(limit, requiredTags.length));
+        }
+      }
+    }
+    const schedule = normalizeScheduleInput(safe.schedule);
+    const episode = typeof options.episode === 'number' && Number.isFinite(options.episode) && options.episode > 0 ? Math.floor(options.episode) : undefined;
+    for (const [k, flag] of Object.entries(safe.skip)) if (Object.hasOwn(platformsOut, k)) platformsOut[k].skip = flag;
+    const prepared: MaitianPublishJson = {
+      version: 1, id: proj.id, ...(wechat ? { articleDraft: wechat } : {}), ...(extract ? { coverFromVideo: true } : {}),
+      ...(!batch ? { sourceUpdatedAt: raw.updatedAt } : {}), ...(episode ? { episode } : {}), name: proj.title, source_backup: '发布素材.md',
+      video: hasVideo ? '成片.mp4' : null, ...(durationSec ? { durationSec } : {}), requiredTags,
+      ...(schedule ? { schedule } : {}), covers: coversMap, platforms: platformsOut,
+    };
+    const { publishJson, markdown } = release('bundle', {
+      publishJson: prepared, markdown: buildSourceMarkdown({ title: proj.title, episode, schedule, hasVideo, platforms: platformsOut, wechat }),
+    }, options.redactionConfirmed);
+    fs.writeFileSync(path.join(bundleDir, '发布素材.md'), markdown, { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(path.join(bundleDir, 'publish.json'), JSON.stringify(publishJson, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+
+    const validation = validateWithFaststart(publishJson, bundleDir, walkRelativeFiles(bundleDir), hasVideo ? '成片.mp4' : null);
+    if (extract) validation.warnings.push('封面由视频取帧生成，请检查各个比例的画面。');
+    return {
+      projectId: proj.id, projectTitle: proj.title, bundleDir: destination, publishJsonPath, markdownPath, publishJson,
+      hasVideo, coversCopied, platforms: [...Object.keys(platformsOut), ...(wechat ? ['gzh'] : [])], ...(schedule ? { schedule } : {}), ...(episode ? { episode } : {}),
+      validation, updatedAt: bundleVersion(bundleDir),
+    };
+  });
 }
 
 /** Scans `<dataDir>/maitian-bundles`, validates against disk files, and returns newest-first summaries. */
@@ -534,8 +593,8 @@ export function listMaitianBundles(): MaitianBundleSummary[] {
     if (!fs.existsSync(publishJsonPath)) continue;
 
     try {
-      const stat = fs.statSync(publishJsonPath);
-      const publishJson = JSON.parse(fs.readFileSync(publishJsonPath, 'utf-8')) as MaitianPublishJson;
+      const updatedAt = bundleVersion(bundleDir);
+      const publishJson = bundleConfig(bundleDirectory(bundleDir)) as MaitianPublishJson;
       const existingFiles = walkRelativeFiles(bundleDir);
       const hasVideo = Boolean(publishJson.video && existingFiles.has(publishJson.video));
       const validation = validateWithFaststart(publishJson, bundleDir, existingFiles, hasVideo ? publishJson.video : null);
@@ -550,8 +609,8 @@ export function listMaitianBundles(): MaitianBundleSummary[] {
         bundleDir, publishJsonPath, markdownPath: path.join(bundleDir, '发布素材.md'),
         hasMarkdown: existingFiles.has('发布素材.md'), hasVideo, videoFile: hasVideo ? publishJson.video : null,
         covers, coversCopied: Object.values(covers).filter(rel => rel && existingFiles.has(rel)),
-        platforms: Object.keys(publishJson.platforms || {}), publishJson, validation,
-        updatedAt: new Date(stat.mtimeMs).toISOString(),
+        platforms: [...Object.keys(publishJson.platforms || {}).filter(id => !publishJson.platforms[id]?.skip), ...(publishJson.articleDraft ? ['gzh'] : [])], publishJson, validation,
+        updatedAt,
       });
     } catch {}
   }
