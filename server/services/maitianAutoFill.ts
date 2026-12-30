@@ -57,9 +57,9 @@ function loadHistory() {
       try {name=String(bundleConfig(bundleDir)?.name||name).slice(0,180);} catch {}
       const states: State[] = row.states.filter((s: State) => channels.includes(s.id)).map((s: State) => {
         const restored = { ...s, logs: [], name: names[s.id] };
-        if (s.identity && directChannels.includes(s.id)) {
+        if (s.identity && directChannels.includes(s.id) && row.articleMode!=='draft') {
           const r = readReceipt(s.id,s.identity);
-          if (r) {
+          if (r && (s.id!=='gzh'||r.bundle===row.bundle)) {
             restored.receipt = publicReceipt(r);
             if (row.action==='verify' && (!r.checkedAt || Date.parse(r.checkedAt)<Date.parse(row.startedAt))) restored.lastCheckFailed=true;
             restored.status = receiptLabels[r.status];
@@ -132,10 +132,10 @@ function finishJob(run: Run, msg?: string) {
   for (const state of job.states) {
     // A killed worker may not have received the acknowledgement. The disk
     // reservation always wins over a visual state or a retry request.
-    if (state.identity && directChannels.includes(state.id)) {
+    if (state.identity && directChannels.includes(state.id) && job.articleMode!=='draft') {
       try {
         const r = readReceipt(state.id,state.identity);
-        if (r) {
+        if (r && (state.id!=='gzh'||r.draft===run.drafts.get('gzh'))) {
           state.receipt = publicReceipt(r);
           if (job.action==='verify' && (!r.checkedAt || Date.parse(r.checkedAt)<Date.parse(job.startedAt))) state.lastCheckFailed=true;
           if (!hasReceipt(state.status) && !['网络待确认','需要本人确认','未登录','需核对','连接中断'].includes(state.status) && !r.url)
@@ -228,12 +228,13 @@ async function reconcileTargets(run:Run, group:Target[]) {
     const t=group[0],s=job.states.find(v=>v.id==='gzh');
     const row=readReceipt('gzh',s.identity);
     if(row){
-      s.receipt=publicReceipt(row);s.stage='verify';
+      if(job.articleMode==='draft'&&row.status==='published'&&row.draft!==run.drafts.get('gzh'))return group;
       if(row.draft!==run.drafts.get('gzh')||job.articleMode==='draft'){
         s.lastCheckFailed=true;
         note(s,'需核对','同一成片已有图文发表记录，未另存或提交。');
         return [];
       }
+      s.receipt=publicReceipt(row);s.stage='verify';
       if(job.action!=='verify'&&['published','rejected'].includes(row.status)){
         note(s,receiptLabels[row.status],'复用同一成片的图文回执，未重复发表。','info');
         return [];

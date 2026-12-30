@@ -284,7 +284,7 @@ export function markupProof(html:string){
 // Preserve the complete namespace and asset ID. Never strip arbitrary
 // trailing numbers or match a set of URLs without respecting their order.
 function variants(pathname:string){
-  const match=/^(\/mmbiz_jpg\/[a-zA-Z0-9_-]+\/)(0|640)$/.exec(pathname);
+  const match=/^(\/(?:sz_)?mmbiz_jpg\/[a-zA-Z0-9_-]+\/)(0|640)$/.exec(pathname);
   return match?[match[1]+'0',match[1]+'640']:[pathname];
 }
 export function matchesNews(got:any,want:ReturnType<typeof wechatNews>,crop=true){

@@ -28,7 +28,9 @@ export function officialAccount(signal,guard){
     fs.appendFileSync(log,op+'\n');
     if(op==='media/uploadimg'||op==='material/add_material'){
       if(!Buffer.isBuffer(value)||value[0]!==255||value[1]!==216)throw Error('JPEG expected');
-      return op==='media/uploadimg'?{url:'https://mmbiz.qpic.cn/mmbiz_jpg/'+createHash('sha256').update(value).digest('hex')+'/0?wx_fmt=jpeg'}:{media_id:'fake-cover'};
+      const count=fs.readFileSync(log,'utf8').split('media/uploadimg').length-1;
+      const dir=count%2?'sz_mmbiz_jpg':'mmbiz_jpg';
+      return op==='media/uploadimg'?{url:'https://mmbiz.qpic.cn/'+dir+'/'+createHash('sha256').update(value).digest('hex')+'/0?wx_fmt=jpeg'}:{media_id:'fake-cover'};
     }
     if(op==='draft/add'){
       if(value.articles?.length!==1)throw Error('single item expected');
@@ -153,7 +155,7 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
       if(!reencoded.size)return render(composePage(read(),'live'));
       const news=read(),urls=[...reencoded.keys()];
       let i=0;
-      return render(layout(news,news.content.replace(/https:\/\/mmbiz\.qpic\.cn\/mmbiz_jpg\/[^"]+/g,()=>urls[i++])));
+      return render(layout(news,news.content.replace(/https:\/\/mmbiz\.qpic\.cn\/(?:sz_)?mmbiz_jpg\/[^"]+/g,()=>urls[i++])));
     }
     return render(composePage(read(),({'/cgi-bin/drafts':'draft','/cgi-bin/appmsg_edit':'edit','/cgi-bin/records':'records'})[u.pathname]||'login'));
   });
@@ -161,6 +163,59 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   const text=path.join(copy,'article-input.json');
   fs.writeFileSync(text,JSON.stringify(article));
   const args=['scripts/maitian.mjs'];
+  // Launch in a different directory, as a Gemini client does. Start a
+  // fresh stdio connection on each call to exercise disconnect recovery.
+  const {execFile}=await import('node:child_process');
+  const home=fs.realpathSync(copy);
+  const mcp=(name,input)=>new Promise((resolve,reject)=>{
+    const child=execFile(process.execPath,[path.join(home,'scripts','maitian.mjs'),'--wechat-mcp'],{
+      cwd:incoming,env:{PATH:process.env.PATH,HOME:home,NODE_ENV:'test',WORKBENCH_DATA_DIR:data,
+        WORKBENCH_REDACTION_RULES:path.join(copy,'test-rules.json')},timeout:30000,maxBuffer:6000000
+    },(err,out)=>{
+      if(err)return reject(err);
+      try{resolve(JSON.parse(out).result)}catch(e){reject(e)}
+    });
+    child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:input}})+'\n');
+  });
+  const localTask=async(name,args)=>{
+    const start=await mcp(name,args);
+    assert(!start.isError,JSON.stringify(start));
+    const {jobId}=JSON.parse(start.content[0].text);
+    assert.match(jobId,/^mcp-[a-f0-9]{40}$/);
+    for(let i=0;i<15;i++){
+      const status=await mcp('wechat_prepare_status',{jobId});
+      assert(!status.isError,JSON.stringify(status));
+      const result=JSON.parse(status.content[0].text);
+      if(result.running)continue;
+      assert(!result.failed,result.detail);
+      return {result,media:status.content.slice(1)};
+    }
+    throw Error('local preparation timeout');
+  };
+  const rawDir=path.join(home,'Movies');
+  fs.mkdirSync(rawDir,{recursive:true});
+  const movie=path.join(rawDir,'河岸.mp4');
+  fs.copyFileSync(path.join(incoming,'main.mp4'),movie);
+  const sourceArgs={source:movie,speech:false,aiGenerated:true,times:[.25,.55,.75]};
+  const {result:material,media}=await localTask('wechat_video_source',sourceArgs);
+  assert.equal(media.length,3);
+  assert(media.every(x=>x.type==='image'&&x.mimeType==='image/jpeg'&&Buffer.from(x.data,'base64')[0]===255));
+  assert(!JSON.stringify(material).includes(movie));
+  const manuscript={title:article.title,digest:article.digest,body:article.body,coverTitle:article.coverTitle,
+    sourceId:material.sourceId,coverFrame:1,figures:article.figures.map(({after,caption},i)=>({after,caption,frame:i+1}))};
+  const {result:arranged}=await localTask('wechat_compose',manuscript);
+  assert.equal(arranged.pictureCount,3);
+  assert(fs.existsSync(arranged.preview));
+  const ready=JSON.parse(fs.readFileSync(path.join(data,'maitian-bundles',arranged.bundle,'publish.json'),'utf8'));
+  assert.equal(ready.articleDraft.aiGenerated,true);
+  assert.deepEqual(ready.articleDraft.figures.map(v=>v.at),sourceArgs.times);
+  assert.deepEqual(Object.keys(ready.platforms),[]);
+  assert((await mcp('wechat_compose',{...manuscript,publish:true})).isError);
+  assert((await mcp('wechat_video_source',{source:movie,notify:true})).isError);
+  fs.appendFileSync(movie,'changed');
+  assert((await mcp('wechat_compose',manuscript)).isError);
+  assert.deepEqual(events,[]);assert.equal(attempts,0);
+  console.log('Gemini stdio: raw video, selected frames, restart, dual covers, preview only, stale source and mixed intent rejected');
   const source=(await cli(...args,original,'--article-source','--times=0.25,0.55,0.75'))[0];
   assert.equal(source.frames.length,3);assert(source.sourceKey);
   const writer=await post('bundles/write-article',{bundleDir:original,expectedVersion:new Date(fs.statSync(path.join(original,'publish.json')).mtimeMs).toISOString(),ai:true,writer:'agent-cast:antigravity',intent:'compose-only'});
@@ -202,6 +257,7 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   assert.equal(ops().filter(n=>n==='draft/add').length,1);
   const news=read();
   assert(news.content.includes('/640?wx_fmt=jpeg'));
+  assert(news.content.includes('/sz_mmbiz_jpg/')&&news.content.includes('/mmbiz_jpg/'));
   assert.equal(news.cover_info.crop_percent_list.length,2);
   assert(!news.content.includes('base64'));assert(!news.content.includes('file:'));
   console.log('WeChat preview, mobile markup, original preserved, isolated official draft + crops verified');

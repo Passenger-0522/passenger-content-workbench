@@ -142,11 +142,22 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
   const {account,portal,mode,signal,guard,progress,edition:{article,digest}}=ctx;
   const identity=article.sourceKey;
   const meta={id:'gzh' as const,identity,draft:digest,bundle:ctx.bundle,job:ctx.job,ai:article.aiGenerated};
-  const prior=readReceipt('gzh',identity);
+  const history=readReceipt('gzh',identity);
+  // A distinct manuscript of an already published cut can be saved as a
+  // draft. Never replace or bypass the cut-level release lock for posting.
+  if(mode==='draft'){
+    if(history&&(history.status!=='published'||history.draft===digest))
+      pause('已有相同稿件或尚未核清的提交，未再存稿。');
+    const {local,save}=openRecord(digest,account.fingerprint);
+    await guard(false);
+    signal.throwIfAborted();
+    await prepareDraft(ctx,local,save);
+    return {draft:true};
+  }
+  const prior=history;
   const record=(status:ReleaseRow['status'],url?:string)=>recordOutcome('gzh',identity,digest,{status,url});
   if(prior){
     if(prior.draft!==digest)pause('同一条成片已有其他图文的提交记录，已阻止再次发表。');
-    if(mode==='draft')pause('这篇图文已有发表记录，未再次写入草稿箱。');
     if(mode!=='verify'&&['published','rejected'].includes(prior.status))return {row:prior};
   }else if(mode==='verify')pause('未找到这条成片的提交记录，没有上传或发表。');
   const {local,save}=openRecord(digest,account.fingerprint);
@@ -154,7 +165,6 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
   await guard(false);
   signal.throwIfAborted();
   const want=prior?wechatNews(article,local):await prepareDraft(ctx,local,save);
-  if(mode==='draft')return {draft:true};
   const proof=newsProof(want,article.aiGenerated);
   const originals=article.figures.map(f=>ctx.edition.images[f.key]);
   const checkDraft=()=>checkRemote(account,local,want);

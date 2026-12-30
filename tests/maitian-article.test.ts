@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getDataDir } from '../server/db';
 import { normalizeArticle,renderArticle,validateArticle,mediaURL } from '../src/maitianArticle';
+import { validateSource,selectFrames } from '../server/services/maitianEvidence';
 import { articleSpec } from '../server/services/maitianArticle';
 import { figureMatches } from '../server/services/maitianWeChatPortal';
 import { runArticle,type ArticleJob } from '../server/services/maitianWeChat';
@@ -91,6 +92,21 @@ describe('单篇公众号图文',()=>{
     expect(matchesNews({...want,content:want.content.replace('wxframe2','wxframe1')},want)).toBe(false);
     expect(matchesNews({...want,cover_info:{}},want)).toBe(false);
     expect(matchesNews({...want,content:want.content+'额外内容'},want)).toBe(false);
+  });
+  it('微信草稿可以混用两种 JPEG 路径，同一位置须保留原目录和图片编号',()=>{
+    const {article}=example();
+    const urls=Object.fromEntries(article.figures.map((f,i)=>[f.key,
+      cdn.replace('/mmbiz_jpg/',i===1?'/mmbiz_jpg/':'/sz_mmbiz_jpg/')+f.key+'/0?wx_fmt=jpeg']));
+    const want=wechatNews(article,{thumb:'master',urls});
+    const resized=want.content.replaceAll('/0?','/640?');
+    expect(matchesNews({...want,content:resized},want)).toBe(true);
+    expect(matchesNews(want,{...want,content:resized})).toBe(true);
+    expect(newsProof(want).imagePaths[0]).toEqual(['/sz_mmbiz_jpg/wxframe1/0','/sz_mmbiz_jpg/wxframe1/640']);
+    for(const content of [
+      resized.replace('sz_mmbiz_jpg','mmbiz_jpg'),resized.replace('sz_mmbiz_jpg','other_mmbiz_jpg'),
+      resized.replace('wxframe1','wxframe3'),resized.replace('/640?','/320?'),
+      resized.replace('wxframe1','tmp').replace('wxframe3','wxframe1').replace('tmp','wxframe3')
+    ])expect(matchesNews({...want,content},want)).toBe(false);
   });
   it('接受微信 JPEG 原图与 640 尺寸互换，仍按顺序核对每一张图的标识',async()=>{
     const {article,state,calls,run}=example();
@@ -219,6 +235,45 @@ describe('单篇公众号图文',()=>{
     expect(figureMatches(close,[one,one],0)).toBe(false);
     expect(figureMatches(Buffer.alloc(0),[one,two],0)).toBe(false);
   });
+  it('视频取材只接收成片，图文稿只选择已提取的画面，不允许附加外部操作',async()=>{
+    for(const source of ['../file.mp4','/etc/passwd','https://example.invalid/v.mp4','~/.env','/tmp/nonvideo.mp4'])
+      expect(()=>validateSource({source})).toThrow();
+    const frames=[{at:1},{at:4.25},{at:12}];
+    const manuscript={...raw,sourceId:'source',coverFrame:2,figures:[
+      {frame:3,after:1,caption:'桥'},{frame:1,after:2,caption:'船'}]};
+    const chosen=selectFrames(manuscript,frames);
+    expect(chosen.coverAt).toBe(4.25);
+    expect(chosen.figures.map(f=>f.at)).toEqual([12,1]);
+    for(const extra of [{coverFrame:4},{publish:true},{notify:true},{source:'/tmp/a.mp4'},
+      {figures:[{frame:1,after:1,caption:'a'},{frame:7,after:2,caption:'b'}]}])
+      expect(()=>selectFrames({...manuscript,...extra},frames)).toThrow();
+    for(const tool of ['wechat_video_source','wechat_compose','wechat_prepare_status'])
+      await expect(articleTool(tool,{...manuscript,action:'publish'},async()=>{throw Error('no network')})).rejects.toThrow('参数无效');
+  });
+  it('已发表成片只允许另存新稿，原文回执、原稿和公开发表锁保持不变',async()=>{
+    const {run,ctx,source,calls,state}=example();
+    const receipt=(await run()).row;
+    expect(receipt.status).toBe('published');
+    calls.length=0;
+    await expect(run('draft')).rejects.toThrow('未再存稿');
+    const changed={...ctx.edition.article,title:'另一篇独立新稿'};
+    ctx.edition={...ctx.edition,article:changed,digest:hash(JSON.stringify(changed))};
+    expect((await run('draft')).draft).toBe(true);
+    expect(calls.filter(op=>op==='draft/add')).toHaveLength(1);
+    expect(calls.every(op=>['draft/get','media/uploadimg','material/add_material','draft/add'].includes(op))).toBe(true);
+    calls.length=0;await run('draft');expect(calls).toEqual(['draft/get']);
+    calls.length=0;
+    await expect(run()).rejects.toThrow('阻止再次发表');
+    await expect(run('verify')).rejects.toThrow('阻止再次发表');
+    expect(calls).toEqual([]);expect(state.publishClicks).toBe(0);
+    expect(readReceipt('gzh',source)).toEqual(receipt);
+  });
+  it('未确认送审结果期间也不能另存相同成片的新版本',async()=>{
+    const {run,ctx,state}=example();
+    state.drop=true;await expect(run()).rejects.toThrow('lost reply');
+    ctx.edition={...ctx.edition,digest:hash('other')};
+    await expect(run('draft')).rejects.toThrow('未再存稿');
+  });
   it('Gemini 单篇工具严格锁定版本、标题与公众号，有回执只核验',async()=>{
     const spec={bundle:'article-test',title:'河堤上的路灯',version:'v1'};
     let previous=false;
@@ -239,8 +294,11 @@ describe('单篇公众号图文',()=>{
     expect(await articleTool('wechat_find',{query:'晚霞'},api)).toMatchObject({count:1,matches:[spec]});
     await expect(articleTool('wechat_status',{jobId:'different'},api)).rejects.toThrow();
     expect(submitted).toHaveLength(0);
+    await articleTool('wechat_save_draft',spec,api);
+    expect(submitted.pop()).toEqual({bundleDir:spec.bundle,expectedVersion:'v1',platforms:['gzh'],action:'publish',articleMode:'draft'});
     await run(spec);
     previous=true;
+    await expect(articleTool('wechat_save_draft',spec,api)).rejects.toThrow('未重复存稿');
     await run(spec);
     expect(submitted).toEqual([{bundleDir:spec.bundle,expectedVersion:'v1',platforms:['gzh'],action:'publish',articleMode:'publish'},
       {bundleDir:spec.bundle,expectedVersion:'v1',platforms:['gzh'],action:'verify'}]);
