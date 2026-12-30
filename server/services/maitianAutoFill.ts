@@ -8,11 +8,16 @@ import { bundleConfig, bundleDirectory, bundleVersion } from './redaction/bundle
 import { PrivacyError } from './redaction-gateway.js';
 import { activateCdpTab, assertMaitianProfile, launchMaitianChrome, listCdpTargets, normalizeCdpPort } from './maitianRunner.js';
 import { groupTargets, planTarget, requestedPlatforms, type Target } from './maitianPlan.js';
+import { articleAssets } from './maitianArticle.js';
+import { runArticle } from './maitianWeChat.js';
+import { officialAccount,WechatPause,pause } from './maitianWeChatApi.js';
+import { wechatPortal } from './maitianWeChatPortal.js';
+import { isIllustrated } from '../../src/maitianArticle.js';
 import { syncOnUse } from './maitianRepo.js';
 import { DomesticRoute } from './maitianNetwork.js';
 import { draftKey, preferredOwner, hasReleaseHistory, publicReceipt, readReceipt, recordOutcome, reserveReceipt } from './maitianReceipts.js';
 import { prepareIdentity, prepareSnapshot, removeSnapshot } from './maitianPrepare.js';
-import { defaultVideoChannels, directChannels, hasReceipt, receiptLabels, type MaitianAction, channels, domestic, finished, names, retryable, type AutoFillJobSnapshot, type AutoFillPlatformState, type Channel } from '../../src/maitian.js';
+import { defaultVideoChannels, directChannels, hasReceipt, receiptLabels, type MaitianAction, type ArticleMode, channels, domestic, finished, names, retryable, type AutoFillJobSnapshot, type AutoFillPlatformState, type Channel } from '../../src/maitian.js';
 import { acceptsPage } from './maitianOrigins.mjs';
 
 export type { AutoFillJobSnapshot, AutoFillPlatformState, AutoFillLogEntry } from '../../src/maitian.js';
@@ -64,7 +69,7 @@ function loadHistory() {
         if (!terminal(restored)) note(restored, s.sent ? '需核对' : '已停止', '服务曾重启，请先检查原页面。');
         return restored;
       });
-      history.push({ action:row.action || 'fill', ai:row.ai, network:row.network, jobId: row.jobId, startedAt: row.startedAt, finishedAt: row.finishedAt,
+      history.push({ action:row.action || 'fill', articleMode:row.articleMode, ai:row.ai, network:row.network, jobId: row.jobId, startedAt: row.startedAt, finishedAt: row.finishedAt,
         bundleDir, cdpPort: normalizeCdpPort(row.cdpPort), name, states, running:false });
     }
   } catch { /* First run or an incomplete local history. */ }
@@ -73,7 +78,7 @@ function loadHistory() {
 function persist() {
   if (!ledger) return;
   const data = history.slice(0, 24).map(job => ({
-    action:job.action, ai:job.ai, network:job.network && {status:job.network.status, split:job.network.split, probes:job.network.probes, renewed:job.network.renewed},
+    action:job.action, articleMode:job.articleMode, ai:job.ai, network:job.network && {status:job.network.status, split:job.network.split, probes:job.network.probes, renewed:job.network.renewed},
     jobId: job.jobId, startedAt: job.startedAt, finishedAt: job.finishedAt, cdpPort: job.cdpPort,
     bundle: path.basename(job.bundleDir),
     states: job.states.map(({ id, identity, ai, lastCheckFailed, status, tabId, stage, sent, uploaded, formDone, completedCovers, fingerprint, videoStamp }) =>
@@ -133,7 +138,7 @@ function finishJob(run: Run, msg?: string) {
         if (r) {
           state.receipt = publicReceipt(r);
           if (job.action==='verify' && (!r.checkedAt || Date.parse(r.checkedAt)<Date.parse(job.startedAt))) state.lastCheckFailed=true;
-          if (!hasReceipt(state.status) && state.status !== '网络待确认' && !r.url)
+          if (!hasReceipt(state.status) && !['网络待确认','需要本人确认','未登录','需核对','连接中断'].includes(state.status) && !r.url)
             note(state,receiptLabels[r.status],'仅可核验已有提交，请勿重新上传。','info');
           else if (!terminal(state)) state.status = receiptLabels[r.status];
           if (hasReceipt(state.status)) state.stage = 'verify';
@@ -181,7 +186,7 @@ async function releaseMessage(run: Run, child: ChildProcess, msg: any) {
   const target=run.targets.find(t=>t.id===msg.id);
   const s=job.states.find(s=>s.id===msg.id);
   const draft=run.drafts.get(msg.id);
-  if (!target?.direct || !s?.identity || !draft || !isCurrent(run) || child !== run.child) return reply({ok:false});
+  if (msg.id==='gzh' || !target?.direct || !s?.identity || !draft || !isCurrent(run) || child !== run.child) return reply({ok:false});
   const id=s.id, identity=s.identity;
   try {
     if (msg.op==='record') {
@@ -219,6 +224,27 @@ async function releaseMessage(run: Run, child: ChildProcess, msg: any) {
 
 async function reconcileTargets(run:Run, group:Target[]) {
   const {job}=run;
+  if(group.length===1 && group[0].id==='gzh' && group[0].direct){
+    const t=group[0],s=job.states.find(v=>v.id==='gzh');
+    const row=readReceipt('gzh',s.identity);
+    if(row){
+      s.receipt=publicReceipt(row);s.stage='verify';
+      if(row.draft!==run.drafts.get('gzh')||job.articleMode==='draft'){
+        s.lastCheckFailed=true;
+        note(s,'需核对','同一成片已有图文发表记录，未另存或提交。');
+        return [];
+      }
+      if(job.action!=='verify'&&['published','rejected'].includes(row.status)){
+        note(s,receiptLabels[row.status],'复用同一成片的图文回执，未重复发表。','info');
+        return [];
+      }
+      t.reconcile=true;
+    }else if(job.action==='verify'){
+      note(s,'需核对','尚无公众号提交记录，未上传或发表。');
+      return [];
+    }
+    return group;
+  }
   if (!group[0].video || (!group.some(t=>t.direct) && !hasReleaseHistory())) return group;
   const matches = group.filter(t=>directChannels.includes(t.id));
   if (!matches.length) return group;
@@ -276,7 +302,7 @@ function startWorker(run: Run) {
     }
     if (msg?.type === 'fatal') { failure = '浏览器连接中断，请核对原页面。'; return; }
     const next: State & {owner?:string} = msg?.state;
-    if (msg?.type !== 'state' || !next || !run.targets.some(t => t.id === next.id) || confirmed.has(next.id)) return;
+    if (msg?.type !== 'state' || !next || (next.id==='gzh' && run.job.action!=='fill') || !run.targets.some(t => t.id === next.id) || confirmed.has(next.id)) return;
     const target = run.job.states.find(s => s.id === next.id);
     if (!target || !Array.isArray(next.logs) || !next.status) return;
     const key = (s: State) => JSON.stringify([s.status, s.stage, s.sent, s.uploaded, s.formDone, s.completedCovers, s.tabId]);
@@ -292,6 +318,52 @@ function startWorker(run: Run) {
   child.on('error', () => { failure = '无法连接麦田填表进程。'; });
   child.once('close', code => finalize(run, failure || (code !== 0 ? '麦田填表进程中断，请核对原页面。' : undefined)));
   return child;
+}
+
+async function handleArticle(run:Run,dir:string,s:State){
+  const {job,signal:{signal}}=run;
+  const guard=async(final=false)=>{
+    signal.throwIfAborted();
+    if(!isCurrent(run)||run.closing)pause('任务已经结束。');
+    if(!run.route||!await run.route.forPlatform('gzh',final))pause('无法确认公众号线路，保留已有微信草稿。','网络待确认');
+    if(!isCurrent(run)||run.closing)pause('任务已经结束。');
+    const current=bundleConfig(job.bundleDir);
+    if(planTarget(job.bundleDir,current,'gzh',true).fingerprint!==s.fingerprint||
+        (job.action==='publish' && current.schedule))pause('文章、配图或发布设置已变化，已停止。');
+  };
+  const progress=(status:string,msg:string,tab?:string)=>{
+    if(!isCurrent(run)||run.closing)return;
+    if(tab)s.tabId=tab;
+    if(status==='图文已核对'){
+      s.uploaded=true;s.formDone=true;s.completedCovers=['235x100','1x1'];
+    }
+    if(status==='提交中')s.sent=true;
+    s.stage=status==='等你验证'?'login':status==='核验中'?'verify':status==='提交中'?'submit':s.formDone?'review':'upload';
+    note(s,status,msg,'info');persist();
+  };
+  try{
+    const edition=articleAssets(dir,bundleConfig(dir),true);
+    if(edition.digest!==run.drafts.get('gzh')||edition.article.sourceKey!==s.identity)pause('原微信图文已变化，未继续。');
+    const account=officialAccount(signal,()=>guard(false));
+    const portal=wechatPortal(job.cdpPort,signal,progress,guard);
+    const result=await runArticle({edition,account,portal,guard,signal,progress,
+      mode:job.action==='verify'?'verify':job.articleMode,job:job.jobId,bundle:path.basename(job.bundleDir)});
+    if(!isCurrent(run)||run.closing)return;
+    if(result.draft){
+      progress('草稿已核对','微信草稿箱已回读，未发表，不群发。');
+    }else if(result.row){
+      s.receipt=publicReceipt(result.row);s.stage='verify';s.lastCheckFailed=!!result.failedCheck;
+      const status=result.row.status;
+      note(s,receiptLabels[status],result.failedCheck?'未核实公开文章，只能查询原提交。':
+        status==='published'?'已核对公开链接、文章标题、完整正文和配图顺序。':
+        status==='rejected'?'微信未通过或已撤下文章，请核对发表记录。':'微信仍在处理，暂未确认公开。',result.failedCheck||status==='rejected'?'err':'info');
+    }
+  }catch(e){
+    if(!isCurrent(run)||run.closing)return;
+    s.lastCheckFailed=true;
+    note(s,e instanceof WechatPause?e.status:'需核对',e instanceof WechatPause?e.message:'无法安全核对公众号原稿或发表记录，已停止。');
+  }
+  persist();
 }
 
 async function execute(run: Run, checkNetwork: boolean) {
@@ -359,12 +431,14 @@ async function execute(run: Run, checkNetwork: boolean) {
     const local = group.filter(t => domestic(t.id));
     if (local.length) {
       for (const target of local) note(state(target), '检查线路', '检查专用 Chrome 的国内出口。', 'info');
-      waiting.push(check.then(ok => {
+      waiting.push(check.then(async ok => {
         if (!isCurrent(run)) return;
         if (ok) {
           const allowed=local.filter(t=>!run.route || run.route.allows(t.id));
           for(const t of local) if (!allowed.includes(t)) note(state(t),'网络待确认','当前平台的创作或上传线路仍在走代理，其他平台继续。');
-          sendBatch(dir,allowed);
+          sendBatch(dir,allowed.filter(t=>!t.direct||t.id!=='gzh'));
+          const article=allowed.find(t=>t.id==='gzh'&&t.direct);
+          if(article)await handleArticle(run,dir,state(article));
         }
         else for (const target of local) note(state(target), '网络待确认', job.network?.status === 'other'
           ? '检测站返回非大陆出口。请检查 VPN 分流后重试。' : '未能确认国内出口，请检查线路后重试。');
@@ -379,7 +453,7 @@ async function execute(run: Run, checkNetwork: boolean) {
 
 export async function startMaitianAutoFill(options: {
   bundleDir: string; platforms?: string[]; cdpPort?: number; mergeRetry?: boolean;
-  action?:MaitianAction; ai?:boolean; force?: boolean; previousJobId?: string; checkNetwork?: boolean; expectedVersion?: string;
+  action?:MaitianAction; articleMode?:ArticleMode; ai?:boolean; force?: boolean; previousJobId?: string; checkNetwork?: boolean; expectedVersion?: string;
 }): Promise<Job> {
   loadHistory();
   const dir = bundleDirectory(options.bundleDir);
@@ -387,8 +461,13 @@ export async function startMaitianAutoFill(options: {
   const action=options.action || 'fill';
   const direct=action==='publish' || action==='verify';
   const ids = requestedPlatforms(config, options.platforms || (direct ? defaultVideoChannels : undefined));
+  const articleMode=options.articleMode;
+  const wantsArticle=ids.includes('gzh') && action==='publish';
+  if((wantsArticle && (!['draft','publish'].includes(articleMode)||!isIllustrated(config.articleDraft)||!options.expectedVersion))||
+     (!wantsArticle&&articleMode!==undefined)||(articleMode==='draft'&&ids.length!==1))
+    throw new PrivacyError('请明确指定公众号单篇发表或仅存草稿，并提供已排版图文版本。',400);
   if (direct && (options.force || options.checkNetwork === false || options.mergeRetry ||
-        ids.some(id=>!directChannels.includes(id)))) throw new PrivacyError('直接发布只接受指定的视频平台，不能跳过线路检查或强制重传。',400);
+        ids.some(id=>!directChannels.includes(id)))) throw new PrivacyError('直接发布只接受指定的分发平台，不能跳过线路检查或强制重传。',400);
   if (action==='publish' && config.schedule) throw new PrivacyError('这份工程包设置了定时，请先核对发布时间，未将定时稿改成立即发布。',409);
   const ai=direct && (options.ai === true || config.aiGenerated === true);
   const port = normalizeCdpPort(options.cdpPort);
@@ -396,7 +475,7 @@ export async function startMaitianAutoFill(options: {
     throw new PrivacyError('素材已更新，请刷新预览后再开始。', 409);
   }
   if (active) {
-    if (!active.signal.signal.aborted && action===active.job.action && ai===active.job.ai && active.job.bundleDir === dir && active.job.cdpPort === port &&
+    if (!active.signal.signal.aborted && action===active.job.action && articleMode===active.job.articleMode && ai===active.job.ai && active.job.bundleDir === dir && active.job.cdpPort === port &&
         ids.length === active.job.states.length && ids.every(id => active.job.states.some(t => t.id === id))) {
       return { ...active.job, reused: true };
     }
@@ -424,6 +503,17 @@ export async function startMaitianAutoFill(options: {
     const state: State = { id, ai:ai || (direct && config.platforms[id]?.aiGenerated===true), name: names[id], status: '准备中', logs: [], tabId: null, fingerprint: plan.fingerprint, videoStamp: plan.videoStamp };
     states.set(id, state);
     if (plan.problem) { note(state, '素材待补', plan.problem); continue; }
+    if(id==='gzh'&&direct){
+      const a=config.articleDraft;
+      if(!isIllustrated(a)||action==='publish'&&ai&&!a.aiGenerated){
+        note(state,'素材待补','请重新生成带有正确 AI 说明的公众号文章。');continue;
+      }
+      state.ai=a.aiGenerated;state.identity=plan.identity=a.sourceKey;plan.duration=a.duration;
+      targets.push(plan);continue;
+    }
+    if (id==='gzh'&&isIllustrated(config.articleDraft)){
+      note(state,'需补充','图文包请使用「存公众号草稿」保留排版，未填写旧版纯文字表单。','info');continue;
+    }
     if (direct && !plan.video) {note(state,'素材待补','直接发布需要视频成片。');continue;}
     if (direct && (action === 'verify' || same?.receipt)) {targets.push(plan);continue;}
     const sentBefore = plan.videoStamp && candidates.find(s => s.sent && s.videoStamp === plan.videoStamp);
@@ -475,14 +565,14 @@ export async function startMaitianAutoFill(options: {
     return { ...prior, reused: true };
   }
   const job: Job = {
-    action, ai, jobId: randomUUID(), bundleDir: dir, cdpPort: port, name: String(config.name || path.basename(dir)).slice(0, 180),
+    action, articleMode, ai, jobId: randomUUID(), bundleDir: dir, cdpPort: port, name: String(config.name || path.basename(dir)).slice(0, 180),
     startedAt: new Date().toISOString(), running: true, states: Array.from(states.values()),
     reused: !targets.length && Array.from(states.values()).some(s => finished(s.status)),
   };
   // Reserve before *any* await. Duplicate requests see this same job even
   // while the first request is doing OCR, launching Chrome or checking IP.
-  const run: Run = { job, targets, drafts:new Map(targets.filter(t=>directChannels.includes(t.id))
-    .map(t=>[t.id,draftKey(config.platforms[t.id])])), authorized:new Set(), ready:new Map(), signal: new AbortController(), snapshots: [] };
+  const run: Run = { job, targets, drafts:new Map(targets.filter(t=>directChannels.includes(t.id) && (t.id!=='gzh'||t.direct))
+    .map(t=>[t.id,t.id==='gzh'?config.articleDraft.assetDigest:draftKey(config.platforms[t.id])])), authorized:new Set(), ready:new Map(), signal: new AbortController(), snapshots: [] };
   active = run;
   history = [job, ...history].slice(0, 24);
   persist();

@@ -17,7 +17,7 @@ const domains = {
   douyin: ['douyin.com','douyinvod.com','douyinpic.com','snssdk.com','bytedance.com','byteimg.com'],
   channels: ['channels.weixin.qq.com','finder.video.qq.com','weixin.qq.com','wxapp.tc.qq.com'],
   bilibili: ['bilibili.com','bilivideo.com','biliapi.net','biliapi.com','hdslb.com'],
-  gzh: ['mp.weixin.qq.com','mmbiz.qpic.cn'],
+  gzh: ['mp.weixin.qq.com','api.weixin.qq.com','mmbiz.qpic.cn'],
 };
 type Flow = { id: string; host: string; type: string; port: string; target: string; direct: boolean; rule: boolean };
 export function proxyFlows(conns: Flow[], ports: Set<string>, ids: string[]) {

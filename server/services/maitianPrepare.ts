@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { collectEvidence } from './maitianEvidence.js';
+import { articleEdition,articleAssets,sourceVideo } from './maitianArticle.js';
+import { isIllustrated } from '../../src/maitianArticle.js';
 import { adaptVideoSnapshot, identifyVideo } from './maitianVideo.js';
 import { adapt, extractCoverFrame, formats } from './maitianCovers.js';
 import { inspectImageDimensions } from './handoff.js';
@@ -8,7 +11,7 @@ import { getFfmpegPath } from './video.js';
 import { fork, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getDataDir } from '../db.js';
-import { bundleConfig, bundleDirectory, bundlePath, checkedBundle, snapshotForWorker } from './redaction/bundle.js';
+import { bundleConfig, bundleDirectory, bundlePath, bundleVersion, checkedBundle, snapshotForWorker } from './redaction/bundle.js';
 import { checkVideoContainer, inspectBundleAsset, writeVideo } from './redaction/media.js';
 import { PrivacyError } from './redaction-gateway.js';
 import { privacyFailure, RedactionBlocked, release } from './redaction/policy.js';
@@ -18,6 +21,8 @@ import { assertTargets, type Target } from './maitianPlan.js';
 type Request =
   | { op: 'ingest'; file: string; output: string }
   | { op: 'export'; id: string; options: ExportMaitianBundleOptions }
+  | { op:'evidence';dir:string;version:string }
+  | { op:'article'; dir:string; version:string; payload?:any; ai:boolean }
   | { op: 'identify'; dir:string; targets:Target[] }
   | { op: 'snapshot'; dir: string; targets: Target[] }
   | { op: 'open'; dir: string; platforms: string[] }
@@ -27,7 +32,7 @@ type Request =
 // may be extended, never a manually assembled source bundle.
 function materializeArticle(dir: string, config: any) {
   const article = config.platforms.gzh;
-  if (!article?.coverKeys) return;
+  if (!article?.coverKeys || isIllustrated(article)) return;
   for (const ratio of ['235x100', '1x1'] as const) {
     const source = article.coverKeys?.[ratio];
     if (!source || source === ratio) continue;
@@ -49,6 +54,11 @@ function prepare(req: Request) {
   }
   if (req.op === 'export') return exportProjectToMaitianBundle(req.id, req.options);
   const dir = bundleDirectory(req.dir);
+  if (req.op==='evidence'){
+    if(bundleVersion(dir)!==req.version)throw new PrivacyError('工程包已变化，未开始取材。',409);
+    return collectEvidence(dir,true);
+  }
+  if (req.op === 'article') return articleEdition(dir,req.version,req.payload,req.ai);
   if (req.op === 'open') return checkedBundle(dir, 'bundle-open', { platforms: req.platforms }).config;
   if (req.op === 'preview') {
     const b = bundleConfig(dir);
@@ -74,7 +84,7 @@ function prepare(req: Request) {
     const dims=Object.hasOwn(formats,ratio) ? formats[ratio] : null;
     if (dims && (Math.abs(size.width/size.height-dims[0]/dims[1]) >= .002 || size.width < dims[0]/2 ||
         size.height < dims[1]/2 || fs.statSync(file).size > 3*1024**2 ||
-        (['235x100','1x1'].includes(ratio) && req.ratio!==req.key))) {
+        (['235x100','1x1'].includes(ratio) && req.ratio!==req.key && !/^wx(wide|square)$/.test(req.key)))) {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'maitian-preview-'));
       try {
         const dest = path.join(tmp, 'cover.jpg');
@@ -98,7 +108,17 @@ function prepare(req: Request) {
   const snapshot = snapshotForWorker(inspected);
   try {
     materializeArticle(snapshot.dir, inspected.config);
-    const direct = req.targets.find(t => t.direct && !t.reconcile);
+    const article=inspected.config.platforms.gzh;
+    if (isIllustrated(article)) {
+      if ((article as any).assetDigest!==articleAssets(snapshot.dir,inspected.config,true).digest)
+        throw new PrivacyError('文章和配图已经变化，请重新排版。',409);
+      if (req.targets.some(t=>t.id==='gzh' && t.direct && !t.reconcile)) {
+        const info=identifyVideo(sourceVideo(dir,bundleConfig(dir)));
+        if(info.identity!==article.sourceKey || info.duration!==article.duration)
+          throw new PrivacyError('文章和当前成片不一致，请重新取帧。',409);
+      }
+    }
+    const direct = req.targets.find(t => t.id!=='gzh' && t.direct && !t.reconcile);
     if (direct) adaptVideoSnapshot(snapshot.dir,inspected.config,direct.duration);
     assertTargets(dir, bundleConfig(dir), req.targets);
     return snapshot.dir;
@@ -185,7 +205,7 @@ function request<T>(req: Request, signal?: AbortSignal): Promise<T> {
       }
       resolve(msg.result);
     }
-    const timer = setTimeout(failed, 10 * 60 * 1000);
+    const timer = setTimeout(failed, (req.op==='evidence'?25:10) * 60 * 1000);
     worker.once('message', receive);
     worker.once('exit', failed);
     worker.once('error', failed);
@@ -207,6 +227,10 @@ export function prepareExport(id: string, options: ExportMaitianBundleOptions) {
   exportsInProgress.set(key, task);
   return task;
 }
+export const prepareEvidence = (dir:string,version:string) =>
+  request<ReturnType<typeof collectEvidence>>({op:'evidence',dir,version});
+export const prepareArticle = (dir:string,version:string,payload?:any,ai=false) =>
+  request<string>({op:'article',dir,version,payload,ai});
 export const prepareIngest = (file: string, output: string) =>
   request<{ durationSec?: number }>({ op: 'ingest', file, output });
 export const prepareIdentity = (dir: string, targets:Target[], signal: AbortSignal) =>

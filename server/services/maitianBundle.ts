@@ -73,7 +73,7 @@ export interface MaitianPlatformCopyInput {
 
 export interface MaitianBundleValidationResult { valid: boolean; errors: string[]; warnings: string[]; }
 export interface MaitianPlatformValidationResult extends MaitianBundleValidationResult { xCharWeight?: number; }
-export interface ExportMaitianBundleOptions { expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[] | string; platforms?: string[]; redactionConfirmed?: boolean; }
+export interface ExportMaitianBundleOptions { forArticle?: boolean; expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[] | string; platforms?: string[]; redactionConfirmed?: boolean; }
 
 export interface MaitianPublishJson {
   version: 1; id: string; episode?: number; name: string; source_backup: string; video: string | null;
@@ -465,7 +465,7 @@ export function exportProjectToMaitianBundle(
       const owner = variants.find(v => v.id === selected[id]?.id);
       return owner && [owner.videoPath, owner.videoUrl].map(resolveWorkbenchAssetToDisk).find(Boolean);
     };
-    const useVideo = mediaIds.some(id => id !== 'gzh');
+    const useVideo = mediaIds.some(id => id !== 'gzh') || (options.forArticle===true && mediaIds.includes('gzh'));
     const resolvedVideo = useVideo ? [proj.baseVideo?.path, proj.baseVideo?.url].map(resolveWorkbenchAssetToDisk).find(Boolean)
       || mediaIds.map(videoFor).find(Boolean) || null : null;
     const targetVideo = path.join(bundleDir, '成片.mp4');

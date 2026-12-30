@@ -12,7 +12,8 @@ import { bundleReceipts } from './services/maitianReceipts.js';
 import { recoverSplit } from './services/maitianNetwork.js';
 import { saveMaitianCopy } from './services/maitianCopy.js';
 import { receiveVideo } from './services/maitianUpload.js';
-import { prepareExport, previewCover } from './services/maitianPrepare.js';
+import { writeArticle } from './services/maitianArticleWriter.js';
+import { prepareArticle, prepareExport, previewCover } from './services/maitianPrepare.js';
 import { bundleDirectory, bundleConfig } from './services/redaction/bundle.js';
 import {
   fetchTikHubTrends, getSchedulerState, saveSchedulerState,
@@ -229,7 +230,7 @@ app.get('/api/auth/token', (req, res) => {
   if (!isLoopbackHostHeader(req.headers.host) || !isLoopbackAddress(req.socket?.remoteAddress)) {
     return res.status(403).json({ error: 'Forbidden: token handshake is loopback-only' });
   }
-  res.json({ token: LOCAL_SESSION_TOKEN, loopbackOnly: true, redactionGateway: 1, maitianFlow: 2, maitianRelease: 1 });
+  res.json({ token: LOCAL_SESSION_TOKEN, loopbackOnly: true, redactionGateway: 1, maitianFlow: 2, maitianRelease: 1, maitianArticle: 1 });
 });
 
 app.use((req, res, next) => {
@@ -294,7 +295,7 @@ app.get('/api/health', (_req, res) =>
     loopbackOnly: true,
     pid: process.pid,
     uptimeSec: Math.round(process.uptime()),
-    maitianFlow: 2, maitianRelease: 1,
+    maitianFlow: 2, maitianRelease: 1, maitianArticle: 1,
     singleProcessUi: fs.existsSync(path.join(DIST_DIR, 'index.html')),
   })
 );
@@ -894,6 +895,23 @@ app.post('/api/maitian/bundles/validate', route('麦田文案与工程包校验�
 app.post('/api/maitian/bundles/copy', route('保存平台文案失败', (req, res) => {
   res.json(saveMaitianCopy(req.body));
 }));
+app.post('/api/maitian/bundles/write-article',route('Gemini 写稿失败',async(req,res)=>{
+  const {bundleDir,expectedVersion,ai,writer,intent}=req.body||{};
+  if(!cleanStr(bundleDir)||!cleanStr(expectedVersion)||writer!=='agent-cast:antigravity'||intent!=='compose-only'||
+     typeof ai!=='boolean'||Object.keys(req.body).some(k=>!['bundleDir','expectedVersion','writer','intent','ai'].includes(k)))
+    return res.status(400).json({error:'需要明确选择 Gemini 仅写图文，不会上传或发表。'});
+  const target=await writeArticle(bundleDir,expectedVersion,ai);
+  res.json({success:true,bundleDir:target});
+}));
+app.post('/api/maitian/bundles/article',route('公众号排版失败',async(req,res)=>{
+  const {bundleDir,expectedVersion,article,ai}=req.body||{};
+  if (!cleanStr(bundleDir)||!cleanStr(expectedVersion)||(article!==undefined&&(!article||typeof article!=='object'||Array.isArray(article)))||
+      (ai!==undefined&&typeof ai!=='boolean')||Object.keys(req.body).some(k=>!['bundleDir','expectedVersion','article','ai'].includes(k)))
+    return res.status(400).json({error:'请核对图文来源、文稿和工程包版本。'});
+  const target=bundleDirectory(bundleDir);
+  const built=await prepareArticle(target,expectedVersion,article,ai===true);
+  res.json({success:true,bundleDir:built});
+}));
 app.post('/api/maitian/bundles/preview-cover', route('封面预览失败', async (req, res) => {
   const { bundleDir, key } = req.body || {};
   if (typeof bundleDir !== 'string' || !bundleDir || typeof key !== 'string') return res.status(400).json({ error: '请指定工程包和封面。' });
@@ -906,6 +924,7 @@ app.post('/api/maitian/bundles/export', route('编译生成麦田发布工程包
   const running = getMaitianAutoFillJob();
   if (running?.running && path.basename(running.bundleDir) === projectId) return res.status(409).json({ error: '本项目正在填表，已保留这一版素材。' });
   const exported = await prepareExport(projectId, {
+    forArticle: req.body?.forArticle===true,
     expectedUpdatedAt: cleanStr(req.body?.expectedUpdatedAt),
     schedule: schedule || undefined, episode: optNum(episode), requiredTags, platforms: Array.isArray(platforms) ? platforms : undefined,
     redactionConfirmed: auditConfirmed(req),
@@ -944,12 +963,12 @@ app.post('/api/maitian/publish/autofill', async (req, res) => {
 });
 // The old autofill endpoint can never opt in by passing a flag.
 app.post('/api/maitian/publish/release', route('直接发布或核验失败', async (req,res)=>{
-  const { action, bundleDir, platforms, expectedVersion, ai } = req.body || {};
+  const { action, bundleDir, platforms, expectedVersion, ai, articleMode } = req.body || {};
   if (!['publish','verify'].includes(action) || !cleanStr(bundleDir) || !cleanStr(expectedVersion) ||
       !Array.isArray(platforms) || !platforms.length || platforms.some(p=>!cleanStr(p)) ||
-      Object.keys(req.body).some(k=>!['action','bundleDir','platforms','expectedVersion','ai'].includes(k)) ||
+      Object.keys(req.body).some(k=>!['action','bundleDir','platforms','expectedVersion','ai','articleMode'].includes(k)) ||
       (ai != null && typeof ai !== 'boolean')) return res.status(400).json({error:'请明确指定视频、平台、版本和发布或核验操作。'});
-  const job = await startMaitianAutoFill({action,bundleDir,platforms,expectedVersion,ai});
+  const job = await startMaitianAutoFill({action,bundleDir,platforms,expectedVersion,ai,articleMode});
   res.json({success:true,job});
 }));
 app.post('/api/maitian/publish/receipts',route('读取本地回执失败',(req,res)=>{

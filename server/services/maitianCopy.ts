@@ -29,6 +29,8 @@ export function saveMaitianCopy(input: any) {
   };
   check();
   const source = platformDraft(b, id);
+  if(id==='gzh'&&source?.format==='illustrated-v1')
+    throw new PrivacyError('图文需要重新校对正文、封面和配图，不能只替换文字。',409);
   if (!source || source.skip || (id === 'x' && ['article', 'article+quote'].includes(source.mode))) {
     throw new PrivacyError('这个平台没有可修改的普通文案。', 422);
   }

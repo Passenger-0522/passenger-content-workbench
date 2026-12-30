@@ -1,6 +1,7 @@
 import { PageHeader } from './ui/PageHeader';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { defaultVideoChannels, type MaitianAction, channels, domestic, names, platformDraft, videoRequired, matchesProjectExport, type Channel, type AutoFillJobSnapshot } from '../maitian';
+import { isIllustrated } from '../maitianArticle';
 import { MaitianProgress, MaitianReceipts } from './MaitianProgress';
 import { MaitianPreview } from './MaitianPreview';
 import { Sparkles, Send, Copy, Check, CheckCircle2, AlertTriangle, AlertCircle, Info, Clock, Layers, RefreshCw, ExternalLink, ChevronDown, ChevronUp, FileText, Hash, Calendar, ArrowUpRight, TrendingUp, Eye, Video, Image as ImageIcon, Zap, Target, Search, Trash2 } from 'lucide-react';
@@ -131,6 +132,8 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
     });
   };
   const [aiVideo, setAiVideo] = useState(false);
+  const [writing,setWriting]=useState(false);
+  const [includeArticle,setIncludeArticle]=useState(false);
   const [includeX, setIncludeX] = useState(false);
   useEffect(()=>{setAiVideo(false);setIncludeX(false);},[choice]);
   const [checkNetwork, setCheckNetwork] = useState(true);
@@ -282,16 +285,23 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   const available = channels.filter(id => {
     if (!sourceBundle) return Boolean(selectedProject) && (hasVideo || !videoRequired(id));
     const p = platformDraft(sourceBundle.publishJson, id);
+    if(id==='gzh'&&hasVideo&&!p?.skip)return true;
     return p && !p.skip && (!videoRequired(id) || p.video || sourceBundle.publishJson?.video);
   });
   const selectedPlatforms = available.filter(id => preferred.includes(id));
-  const directTargets = selectedPlatforms.filter(id=>defaultVideoChannels.includes(id) || (id==='x' && (includeX || selectedPlatforms.length===1)));
   const exportKey = JSON.stringify([selectedProjectId, selectedProject?.updatedAt, selectedPlatforms, cfg]);
   const requestedTags = cfg.tags.split(/[,，]/).map(t => t.trim().replace(/^#/, '')).filter(Boolean);
   const existingExport = selectedProject && bundles.find(b => b.validation.valid &&
     b.bundleDir.split('/').pop() === selectedProject.id &&
     matchesProjectExport(b.publishJson, selectedProject, selectedPlatforms, fmtIso(cfg.schedule), cfg.episode, requestedTags));
   const activeBundle = sourceBundle || existingExport || (exportKey === compiledKey ? latestExport : null);
+  const manuscript=activeBundle?.publishJson?.articleDraft;
+  const illustrated=isIllustrated(manuscript);
+  const wxSelected=selectedPlatforms.includes('gzh');
+  const directTargets=selectedPlatforms.filter(id=>defaultVideoChannels.includes(id)||
+    (id==='x'&&(includeX||selectedPlatforms.length===1))||(id==='gzh'&&includeArticle&&illustrated));
+  const hasVideoTarget=selectedPlatforms.some(id=>id!=='gzh');
+  useEffect(()=>setIncludeArticle(false),[choice,activeBundle?.updatedAt,wxSelected]);
   const previewVersion = useRef('');
   useEffect(() => {
     if (!preview || !activeBundle) return;
@@ -301,7 +311,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
       setCompiledKey('');
     }
   }, [preview, activeBundle?.updatedAt]);
-  const busy = startingAutoFill || exporting || binding || reading || !!autoFillJob?.running;
+  const busy = writing || startingAutoFill || exporting || binding || reading || !!autoFillJob?.running;
   const bindFile = async (file?: File) => {
     if (!file || hasVideo || busy || lock.current || (!sourceBundle && !selectedProject)) return;
     setProblem(''); lock.current = true; setBinding(true);
@@ -394,8 +404,8 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
     finally { setCheckingLogins(false); }
   };
 
-  const prepare = async () => {
-    if (activeBundle) return activeBundle;
+  const prepare = async (articleSource=false) => {
+    if (activeBundle && (!articleSource||activeBundle.hasVideo||sourceBundle)) return activeBundle;
     if (!selectedProject || !selectedPlatforms.length) throw new Error('请选择项目和平台。');
     if (!selectedProjectId) throw new Error('找不到该工程包，请刷新列表。');
     const ep = cfg.episode.trim() ? Number(cfg.episode.trim()) : undefined;
@@ -405,7 +415,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
       setExporting(true);
       const raw: any = await api.exportMaitianBundle({
         projectId: selectedProjectId, expectedUpdatedAt: selectedProject.updatedAt, schedule: fmtIso(cfg.schedule),
-        episode: ep, requiredTags, platforms: selectedPlatforms, redactionConfirmed: blockedExport === exportKey,
+        episode: ep, requiredTags, platforms: selectedPlatforms,forArticle:articleSource, redactionConfirmed: blockedExport === exportKey,
       });
       setBlockedExport('');
       const result = normBundle(raw?.bundle || raw);
@@ -416,6 +426,25 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
       setBlockedExport(e?.code === 'REDACTION_BLOCKED' ? exportKey : '');
       throw e;
     } finally { setExporting(false); }
+  };
+
+  const makeArticle = async (useGemini:boolean) => {
+    if(lock.current||busy||!wxSelected)return;
+    lock.current=true;setWriting(true);setProblem('');
+    try {
+      const from=await prepare(true);
+      const built=await maitianReq<{bundleDir:string}>('/api/maitian/bundles/'+(useGemini?'write-article':'article'),'POST',{
+        bundleDir:from.bundleDir,expectedVersion:from.updatedAt,ai:!!aiVideo||!!from.publishJson?.aiGenerated,
+        ...(useGemini?{writer:'agent-cast:antigravity',intent:'compose-only'}:{}),
+      });
+      const list=(await api.getMaitianBundles()).map(normBundle);
+      const result=list.find(b=>b.bundleDir===built.bundleDir);
+      if(!result||!isIllustrated(result.publishJson?.articleDraft))throw Error('未能重新打开图文包，请刷新工作台。');
+      setBundles(list);choose('b:'+result.bundleDir);setPreferred(['gzh']);
+      previewVersion.current=result.updatedAt;setPreview(true);scrollToDetails('各平台文案和封面');
+      showToast('图文已在本机排好，尚未上传或发表','success');
+    } catch(e:any){setProblem(e.message||'图文准备失败，已保留原稿。');}
+    finally{setWriting(false);lock.current=false;}
   };
 
   const showPreview = async () => {
@@ -433,7 +462,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
     finally { lock.current = false; }
   };
 
-  const handleStartAutoFill = async (targetDir?: string, plats?: string[], mergeRetry = false, force = false, action:MaitianAction='fill') => {
+  const handleStartAutoFill = async (targetDir?: string, plats?: string[], mergeRetry = false, force = false, action:MaitianAction='fill', draftOnly=false) => {
     const toRun = plats ?? selectedPlatforms;
     if (lock.current || busy || !toRun.length) return;
     lock.current = true; setStartingAutoFill(true); setProblem(''); ++poll.current;
@@ -450,6 +479,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
       const endpoint = action==='fill' ? 'autofill' : 'release';
       const res = await maitianReq<{ success: boolean; job: AutoFillJobSnapshot }>('/api/maitian/publish/'+endpoint, 'POST', action!=='fill' ? {
         bundleDir:bundle?.bundleDir, platforms:toRun, expectedVersion:bundle?.updatedAt,action,
+        ...(action==='publish' && toRun.includes('gzh')?{articleMode:draftOnly?'draft':'publish'}:{}),
         ai: action==='publish' && (targetDir ? autoFillJob?.ai : aiVideo),
       } : {
         bundleDir: targetDir || bundle?.bundleDir, platforms: toRun, mergeRetry, force, checkNetwork,
@@ -644,7 +674,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
                   const checked = selectedPlatforms.includes(id), enabled = available.includes(id);
                   const draft = platformDraft(activeBundle?.publishJson, id);
                   const detail = !enabled ? (!hasVideo && videoRequired(id) ? '需关联成片' : '暂无此版本')
-                    : draft?.derivedFrom ? `沿用${names[draft.derivedFrom]}文案`
+                    : id==='gzh' && illustrated ? '文章 · '+manuscript.figures.length+' 张配图' : draft?.derivedFrom ? `沿用${names[draft.derivedFrom]}文案`
                     : id === 'gzh' ? '文章 · 图文封面' : id === 'x' ? hasVideo ? '视频帖' : '文字帖'
                     : ({ channels: '个人页 + 分享卡片', xhs: '竖版 3:4', douyin: '横竖双封面', bilibili: '横版 4:3', youtube: '宽屏 16:9' })[id];
                   const video = id === 'gzh' ? null : draft?.video || activeBundle?.publishJson?.video;
@@ -688,14 +718,38 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
                 <button type="button" className="btn-secondary text-xs sm:text-sm flex-1 sm:flex-initial py-2.5 px-1 sm:px-3.5" disabled={binding || reading || !!filter || exporting || startingAutoFill || !selectedPlatforms.length || (!activeBundle && busy)} onClick={showPreview}>
                   <Eye size={15}/>{blockedExport === exportKey ? '确认并生成匿名预览' : preview && activeBundle ? '收起预览' : '先看文案和封面'}
                 </button>
-                <button type="button" disabled={busy || !!filter || pollFailed || !selectedPlatforms.length || blockedExport === exportKey}
-                  onClick={() => handleStartAutoFill()} className="btn-secondary text-xs sm:text-sm flex-1 sm:flex-initial py-2.5 px-1 sm:px-5">
+                <button type="button" disabled={busy || !!filter || pollFailed || !selectedPlatforms.length || (illustrated&&!hasVideoTarget) || blockedExport === exportKey}
+                  onClick={() => handleStartAutoFill(undefined,illustrated?selectedPlatforms.filter(id=>id!=='gzh'):selectedPlatforms)} className="btn-secondary text-xs sm:text-sm flex-1 sm:flex-initial py-2.5 px-1 sm:px-5">
                   {busy ? <RefreshCw size={15} className="animate-spin"/> : <Send size={15}/>}
-                  {binding ? '校验成片中' : exporting ? '正在准备素材…' : startingAutoFill ? '启动中…' : autoFillJob?.running ? '分发进行中' : '一键上传并填表'}
+                  {binding ? '校验成片中' : exporting ? '正在准备素材…' : startingAutoFill ? '启动中…' : autoFillJob?.running ? '分发进行中' : illustrated&&wxSelected?'视频上传并填表':'一键上传并填表'}
                 </button>
               </div>
             </div>
-            {hasVideo && selectedPlatforms.length>0 && <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-3 flex items-center gap-3 justify-between flex-wrap" aria-label="视频直发">
+            {hasVideo && (wxSelected||illustrated) && <section className="rounded-xl border border-subtle bg-surface p-3.5 space-y-3" aria-label="公众号图文">
+              <div className="flex gap-3 items-start justify-between flex-wrap">
+                <div className="space-y-1 flex-1 min-w-[160px]">
+                  <h3 className="text-[13px] font-semibold flex items-center gap-1.5"><FileText size={15}/>公众号文章 <span className="text-[11px] text-muted font-normal">单篇发表 · 不群发</span></h3>
+                  <p className="text-[13px] text-secondary break-words">{illustrated?manuscript.title:'根据成片写一篇独立长文'}</p>
+                  <p className="text-[11px] text-muted leading-5">{writing?'正在核对成片、文稿和配图，请稍候…':illustrated?
+                    '横版与方版封面 · '+manuscript.figures.length+' 张视频截图 · 发表后核对公开文章':
+                    '点击写稿后，通过 Agent Cast 将已检查的画面、口播或字幕、现有文案交给 Gemini。只生成本机预览。'}</p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {!illustrated&&manuscript?.body&&!manuscript.derivedFrom&&<button type="button" disabled={busy||!!filter} onClick={()=>makeArticle(false)} className="btn-secondary text-xs px-3 py-2">用已有长文排版</button>}
+                  {!illustrated&&<button type="button" disabled={busy||!!filter||blockedExport===exportKey} onClick={()=>makeArticle(true)} className="btn-secondary text-xs px-3 py-2"><Sparkles size={14}/>用 Gemini 写图文</button>}
+                  {illustrated&&<>
+                    {(!preview || !wxSelected)&&<button type="button" className="btn-secondary text-xs px-3 py-2" disabled={busy||!!filter}
+                      onClick={()=>{setPreferred(['gzh']);previewVersion.current=activeBundle.updatedAt;setPreview(true);scrollToDetails('各平台文案和封面');}}>查看公众号图文</button>}
+                    <button type="button" className="btn-secondary text-xs px-3 py-2" disabled={busy||!!filter||pollFailed||!!activeBundle?.schedule}
+                      onClick={()=>handleStartAutoFill(undefined,['gzh'],false,false,'publish',true)}>存公众号草稿</button>
+                    <button type="button" className="btn-primary text-xs px-3 py-2" disabled={busy||!!filter||pollFailed||!!activeBundle?.schedule}
+                      onClick={()=>handleStartAutoFill(undefined,['gzh'],false,false,'publish')}><Send size={14}/>仅发表公众号</button>
+                  </>}
+                </div>
+              </div>
+              {illustrated&&wxSelected&&hasVideoTarget&&<label className="text-xs inline-flex gap-2 items-center"><input type="checkbox" disabled={busy} checked={includeArticle} onChange={e=>setIncludeArticle(e.target.checked)}/>这次发视频时同时发表这篇文章</label>}
+            </section>}
+            {hasVideo && hasVideoTarget && <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-3 flex items-center gap-3 justify-between flex-wrap" aria-label="视频直发">
               <div className="space-y-1.5 min-w-0">
                 <div className="text-[13px] font-semibold">{directTargets.length ? '公开发布到 '+directTargets.map(id=>names[id]).join('、') : '当前选择仅支持填表'}</div>
                 <div className="flex items-center flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
@@ -704,7 +758,8 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
                       disabled={busy||!!activeBundle?.publishJson?.aiGenerated} onChange={e=>setAiVideo(e.target.checked)}/>含 AI 生成内容</label>}
                   {selectedPlatforms.includes('x') && selectedPlatforms.length>1 && <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input type="checkbox" disabled={busy} checked={includeX} onChange={e=>setIncludeX(e.target.checked)}/>同时发布到 X</label>}
-                  {selectedPlatforms.some(id=>['gzh','youtube'].includes(id)) && <span>公众号和 YouTube 仅填表</span>}
+                  {selectedPlatforms.includes('youtube') && <span>YouTube 仅填表</span>}
+                  {wxSelected && !includeArticle && <span>本次视频直发不含公众号</span>}
                 </div>
                 <p className="text-[11px] text-muted">{activeBundle?.schedule||(!sourceBundle&&cfg.schedule) ? '定时稿保留原计划，请使用填表模式' :
                   directTargets.some(domestic) ? '自动检查国内分流，核对封面和声明，提交后查回执' : '复用专用浏览器，提交后核对作品链接'}</p>
@@ -720,16 +775,19 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
           {autoFillJob && (!preview || autoFillJob.running) && <MaitianProgress key={autoFillJob.jobId} job={autoFillJob} busy={busy} stop={handleStopAutoFill} focus={handleFocusTab}
             verify={ids=>handleStartAutoFill(autoFillJob.bundleDir,ids,false,false,'verify')}
             retry={(ids, force) => autoFillJob.action==='publish' && !force
-              ? handleStartAutoFill(autoFillJob.bundleDir,ids,false,false,'publish')
+              ? handleStartAutoFill(autoFillJob.bundleDir,ids,false,false,'publish',autoFillJob.articleMode==='draft')
               : handleStartAutoFill(autoFillJob.bundleDir, ids, true, force)}/>}
           {activeBundle && !preview && !autoFillJob?.running && <MaitianReceipts key={activeBundle.bundleDir} bundleDir={activeBundle.bundleDir}
             version={(activeBundle.updatedAt || '')+(autoFillJob?.finishedAt || '')} busy={busy}
             visibleUrls={autoFillJob?.states.map(s=>s.receipt?.url).filter(Boolean)||[]}
             onVerify={ids=>handleStartAutoFill(activeBundle.bundleDir,ids,false,false,'verify')}/>}
           {preview && activeBundle && <div className="panel p-4 sm:p-5 space-y-3">
-            <MaitianPreview bundle={activeBundle} ids={selectedPlatforms} copy={copyText} busy={busy} saved={updated => {
+            <MaitianPreview key={activeBundle.bundleDir} bundle={activeBundle} ids={selectedPlatforms} copy={copyText} busy={busy} saved={updated => {
               previewVersion.current = updated.updatedAt;
-              setBundles(list => list.map(b => b.bundleDir === updated.bundleDir ? updated : b));
+              if(updated.bundleDir!==activeBundle.bundleDir){
+                setBundles(list=>[updated,...list.filter(b=>b.bundleDir!==updated.bundleDir)]);
+                setChoice('b:'+updated.bundleDir);setIncludeArticle(false);
+              }else setBundles(list => list.map(b => b.bundleDir === updated.bundleDir ? updated : b));
               if (selectedProject) { setLatestExport(updated); setCompiledKey(exportKey); }
               setProblem(''); showToast('已更新当前平台文案', 'success');
               void loadBundles(true);

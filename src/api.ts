@@ -35,7 +35,7 @@ async function getSessionToken(): Promise<string> {
   return '';
 }
 
-const outboundPath = /^\/api\/(?:publish\/|handoff\/export|sources\/[^/]+\/handoff|maitian\/(?:bundles\/(?:export|preview-cover|copy)|publish\/(?:open|autofill|release))|factory\/|matrix\/|video\/|twitter\/|copywriting\/|media\/tts|mobile-gateway\/cloud\/push|sync\/five-platforms\/run)/;
+const outboundPath = /^\/api\/(?:publish\/|handoff\/export|sources\/[^/]+\/handoff|maitian\/(?:bundles\/(?:export|preview-cover|copy|article|write-article)|publish\/(?:open|autofill|release))|factory\/|matrix\/|video\/|twitter\/|copywriting\/|media\/tts|mobile-gateway\/cloud\/push|sync\/five-platforms\/run)/;
 
 export async function request(url: string, init?: RequestInit): Promise<Response> {
   const method = (init?.method || 'GET').toUpperCase();
@@ -300,7 +300,7 @@ export const api = {
     const data = await call<any>('/maitian/bundles', { errMsg: '读取本机工程包失败。' });
     return Array.isArray(data) ? data : Array.isArray(data?.bundles) ? data.bundles : [];
   },
-  exportMaitianBundle: (options: { projectId: string; expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[]; platforms?: string[]; redactionConfirmed?: boolean }) =>
+  exportMaitianBundle: (options: { projectId: string; forArticle?:boolean; expectedUpdatedAt?: string; schedule?: string; episode?: number; requiredTags?: string[]; platforms?: string[]; redactionConfirmed?: boolean }) =>
     post<MaitianBundleSummary>('/maitian/bundles/export', options, '编译麦田发布工程包失败'),
   openMaitianPublishTabs: (options: { bundleDir: string; platforms?: string[]; cdpPort?: number }) =>
     post<MaitianOpenPublishResult>('/maitian/publish/open', options, '拉起平台上传页面失败'),

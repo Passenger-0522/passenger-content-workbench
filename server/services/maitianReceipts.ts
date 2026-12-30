@@ -15,8 +15,28 @@ const urls = {
   channels: /^https:\/\/weixin\.qq\.com\/sph\/[a-zA-Z0-9_-]{4,100}$/,
   x: /^https:\/\/x\.com\/[a-zA-Z0-9_]{1,15}\/status\/\d{10,25}$/,
 };
+// Store only an article permalink. Drop audience tracking, never retain
+// a temporary editor, ticket, preview or authenticated management URL.
+export function publicWechatLink(value:unknown) {
+  if(typeof value!=='string'||value.length>3000||!/^(?:http|https):\/\/mp\.weixin\.qq\.com\/s(?:\?|\/)/.test(value))return;
+  try {
+    const u=new URL(value.replace(/&amp;/g,'&'));
+    if (u.hostname!=='mp.weixin.qq.com'||u.port||u.username||u.password||/[\\\s]/.test(value)||
+        Array.from(u.searchParams.keys()).some(k=>/^(?:tempkey|preview|ticket|pass_ticket|token|authkey|access_token|key|uin|appmsgid)$/i.test(k)))return;
+    const base='https://mp.weixin.qq.com';
+    if(/^\/s\/[A-Za-z0-9_-]{10,96}$/.test(u.pathname))return base+u.pathname;
+    if(u.pathname!=='/s')return;
+    const query=new URLSearchParams();
+    for(const [key,valid]of Object.entries({__biz:/^[\w-]{6,120}={0,2}$/,mid:/^[0-9]{1,24}$/,idx:/^[1-9][0-9]?$/,sn:/^[0-9a-fA-F]{16,64}$/})){
+      const vals=u.searchParams.getAll(key);
+      if(vals.length!==1||!valid.test(vals[0]))return;
+      query.append(key,vals[0]);
+    }
+    return base+'/s?'+query.toString();
+  }catch{return;}
+}
 export const validWorkUrl = (id: string, url: unknown) =>
-  typeof url === 'string' && Boolean(urls[id]?.test(url));
+  typeof url === 'string' && (id==='gzh'?publicWechatLink(url)===url:Boolean(urls[id]?.test(url)));
 function invalid(): never {
   throw new PrivacyError('发布回执不完整或写入失败，已阻止再次提交。', 409);
 }
@@ -114,7 +134,7 @@ export function bundleReceipts(bundle:string) {
   if (!fs.lstatSync(root()).isDirectory()) invalid();
   const out: Array<PublicationReceipt & {id:Channel}> = [];
   for (const file of fs.readdirSync(root())) {
-    const m=/^(bilibili|douyin|channels|xhs|x)-([a-f0-9]{64})\.json$/.exec(file);
+    const m=/^(bilibili|douyin|channels|xhs|x|gzh)-([a-f0-9]{64})\.json$/.exec(file);
     if (!m) continue;
     const row=readReceipt(m[1] as Channel,m[2]);
     if (row?.bundle===bundle) out.push({id:row.id,...publicReceipt(row)});

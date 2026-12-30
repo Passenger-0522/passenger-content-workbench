@@ -6,6 +6,7 @@ import {spawn,execFile,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
+import { installArticleFixture,exerciseArticle } from './article.mjs';
 import { exerciseRelease } from './release.mjs';
 import { chromium } from './driver.mjs';
 import {fixture,hosts} from './pages.mjs';
@@ -46,6 +47,7 @@ try{
     .replace('spawn(DEFAULT_CHROME_BIN,','spawn("/usr/bin/false",');
   assert(!source.includes('spawn(DEFAULT_CHROME_BIN'));assert(source.includes('return '+port+';'));assert(!source.includes('/Applications/Google Chrome.app'));
   fs.writeFileSync(runner,source);
+  installArticleFixture(copy);
   const incoming=path.join(data,'media','uploads');fs.mkdirSync(incoming,{recursive:true});
   const runFF=(...args)=>execFileSync('ffmpeg',['-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',...args],{stdio:'pipe'});
   runFF('testsrc2=duration=1:size=480x270:rate=10','-c:v','libx264','-threads','1','-movflags','+faststart',path.join(incoming,'main.mp4'));
@@ -81,11 +83,11 @@ try{
   async function job(){return (await (await fetch(base+'/api/maitian/publish/job')).json()).job}
   async function finished(){for(let i=0;i<220;i++){const j=await job();if(j && !j.running)return j;await delay(200)}throw Error('job timeout: '+JSON.stringify((await job()).states.map(s=>[s.id,s.status,s.logs.at(-1)])))}
   const cli=async(...args)=>{
-    const result=await promisify(execFile)(process.execPath,args,{cwd:copy,env:{PATH:process.env.PATH,HOME:copy,PORT:new URL(base).port,NODE_ENV:'test',CDP_PORT:port,WORKBENCH_DATA_DIR:data,WORKBENCH_REDACTION_RULES:path.join(copy,'test-rules.json')},timeout:35000});
+    const result=await promisify(execFile)(process.execPath,args,{cwd:copy,env:{PATH:process.env.PATH,HOME:copy,PORT:new URL(base).port,NODE_ENV:'test',CDP_PORT:port,WORKBENCH_DATA_DIR:data,WORKBENCH_REDACTION_RULES:path.join(copy,'test-rules.json')},timeout:100000});
     assert(!result.stdout.includes(token));
     return result.stdout.trim().split('\n').map(line=>JSON.parse(line))
   };
-  if(!process.env.MAITIAN_ONLY_RELEASE){
+  if(!process.env.MAITIAN_ONLY_RELEASE&&!process.env.MAITIAN_ONLY_ARTICLE){
   assert.equal((await cli('scripts/maitian.mjs','--status'))[0].running,false);
   assert((await cli('scripts/maitian.mjs',orphan,'--preview'))[0].valid);
   selected={gzh:{qr:true}};
@@ -254,10 +256,12 @@ try{
   const leftovers=fs.readdirSync(path.join(data,'maitian-bundles')).filter(s=>s.startsWith('.autofill-'));assert.deepEqual(leftovers,[]);
   assert.deepEqual(errors,[]);console.log('OK: UI, export, sessions, duplicate protection, IP split, retry, restart, stable stop and cleanup');
   }
-  await exerciseRelease({editor,data,copy,incoming,post,job,finished,cli,ui,base,
+  const context={editor,data,copy,incoming,post,job,finished,cli,ui,base,
     restart:async()=>{await end();await start();token=(await (await fetch(base+'/api/auth/token')).json()).token},
     shot:async(p,label)=>{if(process.env.MAITIAN_QA_IMAGES)await p.screenshot({path:path.join(process.env.MAITIAN_QA_IMAGES,label+'.png')})}
-  });
+  };
+  if(!process.env.MAITIAN_ONLY_ARTICLE)await exerciseRelease(context);
+  if(!process.env.MAITIAN_ONLY_RELEASE)await exerciseArticle({...context,base});
 } catch(err) {
   const p=ui.pages()[0];if(p){await p.screenshot({path:path.join(q,'failure.png')}).catch(()=>{});console.log('ui:',(await p.locator('body').innerText().catch(()=>'' )).slice(0,620));}
   console.log('error list',errors);throw err;

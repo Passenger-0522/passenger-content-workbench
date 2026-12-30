@@ -25,6 +25,14 @@ scripts/maitian-sync.mjs
 scripts/maitian.mjs
 server/index.ts
 server/services/handoff.ts
+server/services/maitianArticle.ts
+server/services/maitianArticleCover.m
+server/services/maitianArticleWriter.ts
+server/services/maitianEvidence.ts
+server/services/maitianWeChat.ts
+server/services/maitianWeChatApi.ts
+server/services/maitianWeChatPage.mjs
+server/services/maitianWeChatPortal.ts
 server/services/maitianAutoFill.ts
 server/services/maitianAutoFillWorker.mjs
 server/services/maitianBundle.ts
@@ -65,7 +73,10 @@ src/components/MaitianStudio.tsx
 src/components/ProjectStudio.tsx
 src/components/RedactionGuardPanel.tsx
 src/maitian.ts
+src/maitianArticle.ts
 tests/isolation.ts
+tests/maitian-article.test.ts
+tests/maitian-browser/article.mjs
 tests/maitian-browser/browser.mjs
 tests/maitian-browser/driver.mjs
 tests/maitian-browser/pages.mjs
@@ -81,10 +92,10 @@ vitest.config.ts`.split('\n'));
 // may collect exclusively maintained distribution modules, never those
 // shared files, the sync policy or changes to the release tooling itself.
 export const standalone = file => sources.has(file) && (
-  /^server\/services\/maitian(?!Repo)[A-Z]\w*\.(?:ts|mjs)$/.test(file) ||
-  /^src\/(?:maitian\.ts|components\/Maitian\w+\.tsx)$/.test(file) ||
+  /^server\/services\/maitian(?!Repo)[A-Z]\w*\.(?:ts|mjs|m)$/.test(file) ||
+  /^src\/(?:maitian(?:Article)?\.ts|components\/Maitian\w+\.tsx)$/.test(file) ||
   /^extensions\/maitian-publisher\/(?:lib|tools)\//.test(file) ||
-  /^tests\/maitian(?:-browser\/|-distribution\.|-release\.)/.test(file) ||
+  /^tests\/maitian(?:-browser\/|-article\.|-distribution\.|-release\.)/.test(file) ||
   file === 'docs/MAITIAN.md' || file === 'scripts/maitian.mjs'
 );
 

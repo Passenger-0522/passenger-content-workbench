@@ -308,7 +308,7 @@ export class CdpSocketClient {
   private seq = 0;
   private pending = new Map<number, { resolve: (val: any) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
 
-  private constructor(ws: WebSocket) {
+  private constructor(ws: WebSocket, allowDialogs=true) {
     this.ws = ws;
     this.ws.addEventListener('message', (ev: MessageEvent) => {
       try {
@@ -318,7 +318,7 @@ export class CdpSocketClient {
           clearTimeout(waiter.timer);
           this.pending.delete(msg.id);
           msg.error ? waiter.reject(new Error(msg.error.message || 'CDP error')) : waiter.resolve(msg.result);
-        } else if (msg.method === 'Page.javascriptDialogOpening') {
+        } else if (allowDialogs && msg.method === 'Page.javascriptDialogOpening') {
           this.send('Page.handleJavaScriptDialog', { accept: true }, 2000, msg.sessionId).catch(() => {});
         }
       } catch {}
@@ -331,14 +331,14 @@ export class CdpSocketClient {
     this.pending.clear();
   }
 
-  static connect(wsUrl: string, port: number, connectTimeoutMs = 3000): Promise<CdpSocketClient> {
+  static connect(wsUrl: string, port: number, connectTimeoutMs = 3000, allowDialogs=true): Promise<CdpSocketClient> {
     const safeWsUrl = sanitizeLoopbackWsUrl(wsUrl, port);
     return new Promise((resolve, reject) => {
       const sock = new WebSocket(safeWsUrl);
       let settled = false;
       const done = (fn: () => void) => { if (!settled) { settled = true; clearTimeout(timer); fn(); } };
       const timer = setTimeout(() => done(() => { try { sock.close(); } catch {} reject(new Error(`CDP WebSocket connect timeout (${connectTimeoutMs}ms)`)); }), connectTimeoutMs);
-      sock.addEventListener('open', () => done(() => resolve(new CdpSocketClient(sock))));
+      sock.addEventListener('open', () => done(() => resolve(new CdpSocketClient(sock,allowDialogs))));
       sock.addEventListener('error', () => done(() => reject(new Error('Failed to connect to CDP WebSocket'))));
     });
   }

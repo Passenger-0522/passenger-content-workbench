@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Pencil, Download, Image as ImageIcon, LoaderCircle } from 'lucide-react';
-import { localJson } from '../api';
+import { api, localJson } from '../api';
 import { names, platformDraft, videoCoverPlan, coverKey, type Channel } from '../maitian';
+import { isIllustrated,renderArticle,validateArticle,escapeArticle,type WechatArticle } from '../maitianArticle';
 import type { MaitianBundleSummary } from '../types';
 
 const captions: Record<string, string> = { '3x4': '竖版 3:4', '4x3': '横版 4:3', '16x9': '宽屏 16:9', '235x100': '头图 2.35:1', '1x1': '方图 1:1' };
@@ -27,7 +28,7 @@ function previewReader(dir: string) {
   };
 }
 
-function Cover({ read, ratio, code, name }: { read: ReturnType<typeof previewReader>; ratio: string; code: string; name: string }) {
+function Cover({ read, ratio, code, name, large=false }: { large?:boolean; read: ReturnType<typeof previewReader>; ratio: string; code: string; name: string }) {
   const [src, setSrc] = useState('');
   const [error, setError] = useState('');
   useEffect(() => {
@@ -38,7 +39,7 @@ function Cover({ read, ratio, code, name }: { read: ReturnType<typeof previewRea
       .catch(e => { if (live) setError(e.message || '封面无法预览'); });
     return () => { live = false; };
   }, [read, code, ratio]);
-  return <figure className="w-36 max-w-full space-y-1.5">
+  return <figure className={large?"w-full max-w-full space-y-1.5":"w-36 max-w-full space-y-1.5"}>
     <div className="rounded-lg bg-surface-subtle border border-subtle flex items-center justify-center min-h-20 overflow-hidden">
       {src ? <img src={src} className="w-full max-h-56 object-contain" alt={name + ' ' + captions[ratio]}/> :
         error ? <span className="text-warning p-2">{error}</span> : <LoaderCircle size={16} className="animate-spin text-muted"/>}
@@ -50,11 +51,47 @@ function Cover({ read, ratio, code, name }: { read: ReturnType<typeof previewRea
   </figure>;
 }
 
+function FrameRow({frame,read}:{frame:WechatArticle['figures'][number];read:ReturnType<typeof previewReader>}) {
+  const [src,setSrc]=useState('');
+  useEffect(()=>{let live=true;setSrc('');read(frame.key,'').then(v=>{if(live)setSrc(v);}).catch(()=>{});return ()=>{live=false;};},[frame.key,read]);
+  const time=String(Math.floor(frame.at/60)).padStart(2,'0')+':'+String(Math.floor(frame.at%60)).padStart(2,'0');
+  return <figure className="flex gap-3 items-center min-w-0">
+    <div className="w-[105px] shrink-0 aspect-video flex items-center justify-center rounded-md overflow-hidden bg-surface-subtle">
+      {src?<img alt={'原片 '+time} className="w-full h-full object-contain" src={src}/>:<ImageIcon size={14}/>}
+    </div>
+    <figcaption className="min-w-0 break-words"><p className="text-[11px] text-muted mb-1 tabular-nums">{time} · 第 {frame.after} 段后</p>
+      <p className="text-xs leading-5 text-secondary">{frame.caption.replace(/^\d+:\d+\s*/,'')}</p>
+    </figcaption>
+  </figure>;
+}
+
+function ArticleView({article,read}:{article:WechatArticle;read:ReturnType<typeof previewReader>}){
+  const [doc,setDoc]=useState(''),[error,setError]=useState('');
+  useEffect(()=>{
+    let live=true;setDoc('');setError('');
+    void (async()=>{
+      const a=validateArticle(article);
+      const entries=await Promise.all(a.figures.map(async f=>[f.key,await read(f.key,'')]));
+      const html=renderArticle(a,Object.fromEntries(entries),true);
+      if(live)setDoc(`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;style-src 'unsafe-inline'"><body style="margin:16px;background:white;color:#27272a;font-family:-apple-system,BlinkMacSystemFont,sans-serif"><h1 style="font-size:21px;line-height:1.4;margin:8px 10px 26px">${escapeArticle(a.title)}</h1>${html}</body>`);
+    })().catch(e=>{if(live)setError(e.message||'无法读取文章配图');});
+    return ()=>{live=false;};
+  },[read,article.body,article.title]);
+  return <div className="space-y-3">
+    <p className="text-xs text-secondary leading-5">分享摘要 · {article.digest}</p>
+    {doc?<iframe title="公众号手机排版预览" sandbox="" srcDoc={doc} className="w-full max-w-[405px] h-[570px] rounded-xl border border-subtle bg-white"/>
+     :error?<p className="text-warning" role="alert">{error}</p>:<p className="inline-flex gap-2"><LoaderCircle size={15} className="animate-spin"/>正在核对正文配图</p>}
+  </div>;
+}
+
 function CopyEditor({ id, p, bundle, close, saved }: { id: Channel; p: any; bundle: MaitianBundleSummary;
   close: () => void; saved: (b: MaitianBundleSummary) => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [title, setTitle] = useState(p.shortTitle || p.title || '');
   const [body, setBody] = useState(p.body ?? p.desc ?? p.text ?? '');
+  const wx=id==='gzh'&&isIllustrated(p);
+  const [digest,setDigest]=useState(p.digest||'');
+  const [headline,setHeadline]=useState(p.coverTitle||'');
   const [tags, setTags] = useState((p.topics || p.tags || []).join('，'));
   const [warn, setWarn] = useState('');
   const [pending, setPending] = useState(false);
@@ -68,6 +105,15 @@ function CopyEditor({ id, p, bundle, close, saved }: { id: Channel; p: any; bund
     if (pending) return;
     setPending(true); setWarn('');
     try {
+      if(wx){
+        const built=await localJson<{bundleDir:string}>('/api/maitian/bundles/article','POST',{
+          bundleDir:bundle.bundleDir,expectedVersion:bundle.updatedAt,
+          article:{title,digest,body,coverTitle:headline,coverAt:p.coverAt,figures:p.figures,sourceKey:p.sourceKey,aiGenerated:p.aiGenerated},
+        });
+        const updated=(await api.getMaitianBundles()).find(b=>b.bundleDir===built.bundleDir);
+        if(!updated)throw Error('没有找到更新后的排版，请刷新。');
+        saved(updated);close();return;
+      }
       const result = await localJson<Pick<MaitianBundleSummary, 'publishJson' | 'validation' | 'updatedAt'>>('/api/maitian/bundles/copy', 'POST', {
         bundleDir: bundle.bundleDir, version: bundle.updatedAt, id, title, body,
         tags: tags.split(/[,，\n]/).map(t => t.trim()).filter(Boolean),
@@ -80,10 +126,12 @@ function CopyEditor({ id, p, bundle, close, saved }: { id: Channel; p: any; bund
     className="max-w-[95vw] max-h-[94dvh] w-[560px] rounded-xl border border-subtle shadow-xl text-primary bg-surface backdrop:bg-black/45 overflow-y-auto">
     <form onSubmit={save} className="p-5 space-y-4 text-sm">
       <div><h3 className="font-semibold text-base">调整{names[id]}文案</h3>
-        <p className="text-xs text-secondary leading-5 mt-1">只更新这份工程包。原项目、文案备份和已经填好的平台页面保持原样。</p></div>
+        <p className="text-xs text-secondary leading-5 mt-1">{wx?'另存一个图文版本。按原段落号插图，请检查图片位置。':'只更新这份工程包。原项目、文案备份和已经填好的平台页面保持原样。'}</p></div>
       {id !== 'x' && <label className="block">标题
         <input aria-label="平台标题" className="field mt-1.5 w-full" value={title} onChange={e=>setTitle(e.target.value)}/>
       </label>}
+      {wx&&<><label className="block">分享摘要<input className="field mt-1.5 w-full" value={digest} onChange={e=>setDigest(e.target.value)}/></label>
+        <label className="block">封面标题，用 | 分行<input className="field mt-1.5 w-full" value={headline} onChange={e=>setHeadline(e.target.value)}/></label></>}
       <label className="block">正文 <span className="text-xs text-muted tabular-nums">{[...body].length} 字</span>
         <textarea aria-label="平台正文" rows={8} className="field mt-1.5 w-full leading-relaxed resize-y" value={body} onChange={e=>setBody(e.target.value)}/>
       </label>
@@ -142,6 +190,7 @@ export function MaitianPreview({ bundle, ids, copy, saved, busy }: {
   const body = p?.body || p?.desc || p?.text || '';
   const list = p?.topics || p?.tags || [];
   const tags = (Array.isArray(list) ? list : []).map(t => '#' + t).join(' ');
+  const rich=id==='gzh'&&isIllustrated(p);
   const complete = [body, tags].filter(Boolean).join('\n\n');
   return <div className="space-y-3 text-xs" aria-label="各平台文案和封面">
     {edit && <CopyEditor {...edit} saved={saved} close={() => setEdit(null)}/>}
@@ -149,11 +198,11 @@ export function MaitianPreview({ bundle, ids, copy, saved, busy }: {
       {ids.map(k => <button key={k} type="button" aria-pressed={id === k} onClick={() => setKey(k)}
         className={`px-3 py-2 border-b-2 ${k === id ? 'border-accent text-accent font-semibold' : 'border-transparent text-muted hover:text-primary'}`}>{names[k]}</button>)}
     </div>
-    {p ? <div className="flex flex-col md:flex-row gap-5">
+    {p ? <div className={rich?"grid gap-6 xl:grid-cols-[minmax(0,440px)_minmax(0,1fr)]":"flex flex-col md:flex-row gap-5"}>
       <div className="min-w-0 flex-1 space-y-2.5">
         {p.derivedFrom && <p className="text-warning">沿用{names[p.derivedFrom]}现有文案，请确认适合公众号。</p>}
         {title && <div className="flex gap-2 justify-between"><strong className="text-sm break-words">{title}</strong><button type="button" className="shrink-0 flex items-center gap-1 text-muted hover:text-accent" onClick={() => copy(title, 'm-title', '已复制标题')}><Copy size={12}/>复制标题</button></div>}
-        <p className="whitespace-pre-wrap break-words max-h-56 overflow-y-auto text-[13px] text-secondary leading-relaxed">{body}</p>
+        {id==='gzh'&&isIllustrated(p)?<ArticleView article={p} read={read}/>:<p className="whitespace-pre-wrap break-words max-h-56 overflow-y-auto text-[13px] text-secondary leading-relaxed">{body}</p>}
         {tags && <p className="text-accent leading-6">{tags}</p>}
         <div className="flex gap-3 flex-wrap text-muted text-[11px] items-center">
           <button type="button" disabled={!complete} className="btn-secondary px-2.5 py-1.5" onClick={() => copy(complete, 'm-body', '已复制正文和话题')}><Copy size={12}/>复制正文</button>
@@ -163,10 +212,19 @@ export function MaitianPreview({ bundle, ids, copy, saved, busy }: {
           {id !== 'gzh' && (p.video || b.video) && <span>视频 · {p.video || b.video}</span>}
         </div>
       </div>
-      <div className="flex flex-wrap items-start gap-3">
+      {rich?<aside className="min-w-0 space-y-4" aria-label="分享卡片与配图">
+        <h3 className="text-sm font-semibold">分享卡片</h3>
+        <div className="grid gap-4 grid-cols-[minmax(0,2.35fr)_minmax(0,1fr)]">
+          {p.covers.map(ratio=><Cover large key={id+ratio+bundle.updatedAt} read={read} name={names[id]} ratio={ratio} code={coverKey(p,ratio)}/>)}
+        </div>
+        <div className="border-t border-subtle pt-4 space-y-3">
+          <div className="flex gap-2 items-baseline"><h3 className="text-sm font-semibold">正文配图</h3><span className="text-muted">原片取帧 · {p.figures.length} 张</span></div>
+          {p.figures.map(f=><FrameRow key={f.key} read={read} frame={f}/>)}
+        </div>
+      </aside>:<div className="flex flex-wrap items-start gap-3">
         {p.covers?.length ? p.covers.map((ratio: string) => <Cover key={id + ratio + bundle.updatedAt} read={read} name={names[id]} ratio={ratio} code={coverKey(p, ratio)}/>)
           : <span className="flex items-center gap-1 text-muted"><ImageIcon size={13}/>{id === 'x' ? '沿用视频预览' : '未配独立封面'}</span>}
-      </div>
+      </div>}
     </div> : <p>这份工程包里还没有{names[id]}文案。</p>}
   </div>;
 }

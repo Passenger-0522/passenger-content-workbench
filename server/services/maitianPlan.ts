@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { channels, domestic, names, platformDraft, videoRequired, type Channel } from '../../src/maitian.js';
+import { isIllustrated } from '../../src/maitianArticle.js';
 import { bundlePath, selectedMedia } from './redaction/bundle.js';
 import { validateMaitianBundleObject } from './maitianBundle.js';
 import { PrivacyError } from './redaction-gateway.js';
@@ -35,6 +36,8 @@ function inspectPlatform(dir: string, config: any, id: Channel, direct: boolean)
   const problem = (why: string): Target => ({ id, video: null, bytes: 0, fingerprint: '', problem: why });
   const entry = platformDraft(config, id);
   if (!entry || entry.skip) return problem('这个包没有启用该平台，请更换素材或重新生成。');
+  if (direct && id==='gzh' && (!isIllustrated(entry)||(entry as any).derivedFrom||!(entry as any).assetDigest))
+    return problem('请先根据视频生成公众号长文与配图，不能用视频简介发表。');
   const b = selectedMedia(config, [id], false, direct);
   const p = b.platforms[id];
   if (!p.video && videoRequired(id)) return problem('缺少视频，请在原项目中关联成片。');
@@ -44,7 +47,11 @@ function inspectPlatform(dir: string, config: any, id: Channel, direct: boolean)
   if (errors.length) return problem(errors[0].replace(/^.{1,10}：/, '').slice(0, 120));
   const stamp = createHash('sha256').update(JSON.stringify(b));
   let bytes = 0, videoStamp: string | undefined;
-  for (const file of new Set([p.video, ...Object.values(b.covers)])) {
+  // Track the article's source cut for races, without sending video
+  // bytes to WeChat or to the browser upload worker.
+  const articleSource=direct && id==='gzh' ? config.video : undefined;
+  if(articleSource)stamp.update(articleSource);
+  for (const file of new Set([p.video, articleSource, ...Object.values(b.covers)])) {
     if (!file) continue;
     const st = fs.statSync(bundlePath(dir, file), { throwIfNoEntry: false });
     if (!st?.isFile() || !st.size) return problem(file === p.video ? '视频文件不存在或为空，请检查成片。' : '缺少封面文件，请在原项目中补齐。');
@@ -70,7 +77,7 @@ export function assertTargets(dir: string, config: any, targets: Target[]) {
 export function groupTargets(targets: Target[]) {
   const groups = new Map<string, Target[]>();
   for (const target of targets.filter(t => !t.problem)) {
-    const key = JSON.stringify([!!target.coverOnly, target.video]);
+    const key = JSON.stringify([!!target.coverOnly, target.video, target.direct && target.id==='gzh']);
     const group = groups.get(key) || [];
     group.push(target);
     groups.set(key, group);

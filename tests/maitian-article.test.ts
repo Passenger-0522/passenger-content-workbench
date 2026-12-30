@@ -1,0 +1,182 @@
+import { describe,expect,it } from 'vitest';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getDataDir } from '../server/db';
+import { normalizeArticle,renderArticle,validateArticle,mediaURL } from '../src/maitianArticle';
+import { articleSpec } from '../server/services/maitianArticle';
+import { runArticle,type ArticleJob } from '../server/services/maitianWeChat';
+import { officialAccount,serviceProbe,WechatPause,wechatNews,matchesNews,newsProof,canFreePublish } from '../server/services/maitianWeChatApi';
+import { publicWechatLink,readReceipt,validWorkUrl,bundleReceipts } from '../server/services/maitianReceipts';
+import { parseArticleAnswer } from '../server/services/maitianArticleWriter';
+import { handoff } from '../scripts/maitian.mjs';
+
+const body=['## 到渡口','下午绕到小路上才发现，坐在桥下只能看见水面，想看清整条河，还得从第二级台阶走上去，朝石桥的方向看',
+  '## 走过桥','我在桥头停了一会，迎面走来的两个人各提一把伞，风顺着桥洞钻过来，他们把伞往前倾了倾，正好让出后面的旧屋',
+  '**回来的时候又看了一次**，水面这头已经没有太阳了，对岸的屋顶还亮着，截下来这一帧，我才看清上面那排瓦'].join('\n\n');
+const raw={title:'河边的傍晚',digest:'沿着河堤走回家',body,coverTitle:'河边的|傍晚'};
+const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+const valid='https://mp.weixin.qq.com/s/abcDEfghij_23456789';
+const cdn='https://mmbiz.qpic.cn/mmbiz_jpg/';
+let n=0;
+function example(){
+  const num='case-'+(++n),source=hash(num);
+  const article=normalizeArticle(raw,65,source,true);
+  const digest=hash(JSON.stringify(article));
+  const images=Object.fromEntries(['wxmaster','wxframe1','wxframe2','wxframe3'].map(k=>[k,Buffer.from('fake'+k)]));
+  const calls:string[]=[],messages:string[]=[];
+  const state:any={api:true,replies:[0],live:true,publishClicks:0};
+  const response=(op:string,value:any)=>{
+    calls.push(op);
+    if(op===state.fail)throw new WechatPause('失败','需核对',state.code||0);
+    switch(op){
+      case 'media/uploadimg':return {url:cdn+value.toString()+'/0?wx_fmt=jpeg'};
+      case 'material/add_material':return {media_id:'coverId'};
+      case 'openapi/quota/get':
+        expect(value.cgi_path).toBe('/cgi-bin/freepublish/submit');
+        if(!state.api)throw new WechatPause('权限未开放','需核对',76022);
+        return {quota:{daily_limit:10,remain:state.limit??8}};
+      case 'draft/add':
+        expect(value.articles.length).toBe(1);
+        state.news=value.articles[0];
+        if(state.lost)throw Error('lost draft');
+        return {media_id:'draftId'};
+      case 'draft/batchget':return {item:[{media_id:'draftId',content:{news_item:[state.news]}}]};
+      case 'draft/get':
+        expect(value.media_id).toBe('draftId');
+        return {news_item:[state.mutate?.(structuredClone(state.news))||state.news]};
+      case 'freepublish/submit':
+        expect(value).toEqual({media_id:'draftId'});
+        if(state.drop)throw Error('lost reply');
+        return {publish_id:'124567890123456789012'};
+      case 'freepublish/get':
+        expect(value.publish_id).toBe('124567890123456789012');
+        return {publish_id:value.publish_id,publish_status:state.replies.shift(),article_id:'articleId',article_detail:{item:[{article_url:state.url||valid}]}};
+      case 'freepublish/getarticle':return {news_item:[state.news]};
+      case 'freepublish/batchget':return {total_count:state.found?1:0,item:state.found?[{content:{news_item:[{...state.news,url:valid}]}}]:[]};
+      default:throw Error('Unexpected WeChat operation '+op);
+    }
+  };
+  const ctx:ArticleJob={edition:{article,images,digest},mode:'publish',job:num,bundle:num,signal:new AbortController().signal,
+    account:{fingerprint:hash('account'),request:async(op,value)=>response(op,value)},pauseMs:[0,0],progress:(status,msg)=>messages.push(status+' '+msg),
+    guard:async final=>{if(final&&state.block)throw new WechatPause('线路变化','网络待确认');},
+    portal:{publish:async (proof,check,reserve,submit)=>{
+        expect(proof.title).toBe(raw.title);await check();
+        if(state.login)throw new WechatPause('登录','未登录');
+        await reserve();expect(readReceipt('gzh',source)?.status).toBe('reserved');
+        state.publishClicks++;if(state.qr)throw new WechatPause('扫码','需要本人确认');
+        submit();
+      },find:async()=>state.find||{url:valid},live:async(url,proof)=>url===valid&&state.live&&proof.images.length===3}};
+  const run=(mode:ArticleJob['mode']='publish')=>runArticle({...ctx,mode});
+  return {run,ctx,state,messages,source,calls,article};
+}
+describe('单篇公众号图文',()=>{
+  it('核对标题、独立正文、取帧时间、来源和两个封面位置',()=>{
+    const {article}=example();
+    expect(article.figures.map(f=>f.after)).toEqual([1,2,3]);
+    expect(()=>normalizeArticle({...raw,body:'一条视频简介'},62,article.sourceKey,false)).toThrow();
+    expect(()=>normalizeArticle({...raw,body:'<img src=x>'+body},62,article.sourceKey,false)).toThrow();
+    expect(()=>normalizeArticle({...raw,figures:[{after:1,at:62}]},62,article.sourceKey,false)).toThrow();
+    expect(()=>articleSpec({...raw,sourceKey:hash('different')},65,article.sourceKey,true)).toThrow();
+    expect(()=>validateArticle({...article,coverKeys:{}})).toThrow();
+    expect(()=>renderArticle(article,{wxframe1:'file:///tmp/private'})).toThrow();
+    expect(mediaURL('https://mmbiz.qpic.cn.example.invalid/file')).toBe(false);
+    const pictures={thumb:'master',urls:Object.fromEntries(article.figures.map(f=>[f.key,cdn+f.key+'/0']))};
+    const want=wechatNews(article,pictures);
+    expect(want.content).toContain('视频含 AI 生成内容');
+    expect(want.content).not.toMatch(/script|file:|data:image/);
+    expect(newsProof(want).images).toHaveLength(3);
+    expect(matchesNews(want,want)).toBe(true);
+    expect(matchesNews({...want,content:want.content.replace('wxframe2','wxframe1')},want)).toBe(false);
+    expect(matchesNews({...want,cover_info:{}},want)).toBe(false);
+    expect(matchesNews({...want,content:want.content+'额外内容'},want)).toBe(false);
+  });
+  it('只接受已取材秒数，模型不能指定平台、素材路径或触发发布',()=>{
+    const {source}=example(),input={...raw,coverAt:1,figures:[{after:1,at:2,caption:'水面'},{after:2,at:3,caption:'桥头'}],action:'publish',articleMode:'publish',sourceKey:'wrong'};
+    const material={duration:30,sourceKey:source,frames:[1,2,3].map(at=>({at,file:'frame-'+at+'.jpg'}))};
+    const parsed=parseArticleAnswer(JSON.stringify(input)+'\n\n[接下来] test',material,false);
+    expect(parsed.sourceKey).toBe(source);expect(parsed).not.toHaveProperty('action');expect(parsed).not.toHaveProperty('articleMode');
+    expect(()=>parseArticleAnswer(JSON.stringify({...input,coverAt:10}),material,false)).toThrow();
+    expect(()=>parseArticleAnswer('{"insufficient":true}',material,false)).toThrow();
+  });
+  it('不接受临时链接、凭证、短链跳转或同名站点，保留规范化永久链接',()=>{
+    for(const v of [valid+'.evil',valid+'?ticket=hidden',valid.replace('com','com.invalid'),valid+'?preview=1',valid.replace('/s/','/cgi-bin/')])
+      expect(publicWechatLink(v)).toBeUndefined();
+    expect(validWorkUrl('gzh',valid)).toBe(true);expect(publicWechatLink(valid+'?scene=12#rd')).toBe(valid);
+    const long='https://mp.weixin.qq.com/s?__biz=Abcdefgh%3D%3D&mid=12345&idx=1&sn='+'a'.repeat(32);
+    expect(publicWechatLink(long+'&scene=1')).toBe(long);
+    expect(publicWechatLink(long+'&idx=2')).toBeUndefined();
+  });
+  it('草稿回读后立即结束，重试不新增草稿或上传配图',async()=>{
+    const {run,source,calls,state}=example();
+    expect((await run('draft')).draft).toBe(true);
+    expect(readReceipt('gzh',source)).toBeUndefined();
+    expect(state.news.cover_info.crop_percent_list).toHaveLength(2);
+    calls.length=0;await run('draft');expect(calls).toEqual(['draft/get']);
+    expect(fs.readFileSync(path.join(getDataDir(),'maitian-wechat',hash(JSON.stringify(normalizeArticle(raw,65,source,true)))+'.json'),'utf8')).not.toContain(raw.title);
+  });
+  it('断线存稿先找原稿，核对正文和封面',async()=>{
+    const {run,state,calls}=example();state.lost=true;
+    await expect(run('draft')).rejects.toThrow('lost draft');
+    calls.length=0;await run('draft');expect(calls).toEqual(['draft/batchget','draft/get']);
+  });
+  it.each(['title','digest','content','thumb_media_id','cover_info'])('微信远端字段被修改时禁止发表 %s',async field=>{
+    const {run,state,calls}=example();state.mutate=v=>({...v,[field]:'changed'});
+    await expect(run()).rejects.toThrow('不一致');expect(calls).not.toContain('freepublish/submit');
+  });
+  it('初次提交等待成功与公开页面，重复指令和仅核验均不重复发',async()=>{
+    const {run,state,calls,ctx}=example();state.replies=[1,0];
+    const r=await run();expect(r.row?.status).toBe('published');
+    expect(r.row?.url).toBe(valid);expect(bundleReceipts(ctx.bundle)[0].id).toBe('gzh');
+    expect(calls.filter(c=>c==='freepublish/submit')).toHaveLength(1);
+    calls.length=0;await run();await run('verify');expect(calls).toEqual([]);
+    state.live=false;expect((await run('verify')).failedCheck).toBe(true);
+    expect(state.publishClicks).toBe(0);
+  });
+  it('提交结果丢失不允许再发，原记录找回后才确认',async()=>{
+    const {run,state,calls,source}=example();state.drop=true;
+    await expect(run()).rejects.toThrow('lost reply');
+    expect(readReceipt('gzh',source)?.status).toBe('reserved');
+    calls.length=0;state.found=true;
+    expect((await run()).row.status).toBe('published');
+    expect(calls).toEqual(['freepublish/batchget']);expect(state.publishClicks).toBe(0);
+  });
+  it.each([2,3,4,5,6])('识别官方失败或撤下状态 %i',async status=>{
+    const {run,state}=example();state.replies=[status];expect((await run()).row.status).toBe('rejected');
+  });
+  it('不把审核中或仅接口成功当成已发布',async()=>{
+    const a=example();a.state.replies=[1,1];expect((await a.run()).row.status).toBe('submitted');
+    const b=example();b.state.live=false;const x=await b.run();expect(x.row.status).not.toBe('published');expect(x.failedCheck).toBe(true);
+    const c=example();c.state.url='https://example.invalid/unsafe';expect((await c.run()).row.status).not.toBe('published');
+  });
+  it('权限不足由正常页面发表，等待登录时保留草稿，扫码后只能查证',async()=>{
+    const {run,state,source,calls}=example();state.api=false;state.login=true;
+    await expect(run()).rejects.toThrow('登录');expect(readReceipt('gzh',source)).toBeUndefined();
+    calls.length=0;state.login=false;state.qr=true;
+    await expect(run()).rejects.toThrow('扫码');expect(readReceipt('gzh',source).status).toBe('reserved');
+    state.find={status:'review'};expect((await run('verify')).row.status).toBe('review');
+    state.find={url:valid};expect((await run('verify')).row.status).toBe('published');
+    expect(state.publishClicks).toBe(1);expect(calls).not.toContain('draft/add');expect(calls).not.toContain('freepublish/submit');
+  });
+  it('线路变化、额度耗尽及无回执只查均不能投稿',async()=>{
+    const {run,state,source,calls,ctx}=example();
+    await expect(run('verify')).rejects.toThrow('未找到');expect(calls).toHaveLength(0);
+    state.block=true;await expect(run()).rejects.toThrow('线路');expect(readReceipt('gzh',source)).toBeUndefined();
+    state.limit=0;await expect(canFreePublish(ctx.account)).rejects.toThrow('额度');
+    expect(calls).not.toContain('freepublish/submit');expect(state.publishClicks).toBe(0);
+  });
+  it('公众号服务端独立检查出口，浏览器直连不能替代接口线路',()=>{
+    const enc=(v:string)=>new TextEncoder().encode(v);
+    expect(serviceProbe(0,enc(JSON.stringify({ip:'192.0.2.1',addr:'中国 江苏'})))).toBe(true);
+    expect(serviceProbe(1,enc('当前 IP 192.0.2.1 来自于：中国 广东'))).toBe(true);
+    expect(serviceProbe(0,enc('unavailable'))).toBe(false);
+    expect(serviceProbe(1,enc('当前 IP 192.0.2.1 来自于：中国 香港'))).toBe(false);
+    expect(serviceProbe(1,enc('当前 IP 192.0.2.1 来自于：美国'))).toBe(false);
+  });
+  it('测试环境不碰真实凭据，混用草稿、预览、发布和群发标记均应被拒绝',async()=>{
+    expect(()=>officialAccount(new AbortController().signal,async()=>{})).toThrow('隔离测试');
+    for(const flags of [['--article-draft','--publish'],['--article-source','--publish'],['--article-draft','--preview'],['--publish','--notify'],['--article=x','--verify']]){
+      await expect(handoff(['clip.mp4','gzh',...flags])).rejects.toThrow();
+    }
+  });
+});

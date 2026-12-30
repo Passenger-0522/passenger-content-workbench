@@ -16,28 +16,41 @@ export async function handoff(args, legacy = false) {
   const statusOnly = args.includes('--status'), detached = args.includes('--start');
   const retry = args.includes('--retry'), preview = args.includes('--preview');
   const publish=args.includes('--publish'), verify=args.includes('--verify');
-  const direct=publish||verify, ai=args.includes('--ai'), project=args.includes('--project');
+  const saveDraft=args.includes('--article-draft'), evidence=args.includes('--article-source');
+  const direct=publish||verify||saveDraft, ai=args.includes('--ai'), project=args.includes('--project');
   const option = key=>args.find(x=>x.startsWith('--'+key+'='))?.slice(key.length+3);
-  const copy=option('copy'), cover=option('cover');
+  const copy=option('copy'), cover=option('cover'),article=option('article');
   const flags = args.filter(arg => arg.startsWith('--'));
   const [source, selection, ...extra] = args.filter(arg => !arg.startsWith('--'));
   const video=/\.(mp4|mov|mkv|webm)$/i.test(source||'');
-  if (extra.length || flags.some(f => !['--help','--status','--start','--retry','--preview','--publish','--verify','--project','--ai'].includes(f) && !/^--(copy|cover)=.+/.test(f)) ||
-      (legacy && (direct||project||ai||video||copy||cover)) || (publish&&verify) || (direct && (preview||retry||statusOnly)) ||
-      (publish&&!source) || (verify&&(project||ai||video)) || (ai&&!publish&&!(video&&preview)) ||
-      ((copy||cover)&&!video) || (video&&(project||(!publish&&!preview))) || (project&&(!source||retry||statusOnly)) ||
+  if (evidence) {
+    if (!source||legacy||selection||extra.length||flags.some(f=>!['--article-source','--speech'].includes(f)&&!/^--times=\d+(?:\.\d+)?(?:,\d+(?:\.\d+)?)*$/.test(f))) throw Error('视频取材只在本机进行，请单独运行 --article-source。');
+    const {tsImport}=await import('tsx/esm/api');
+    const {collectEvidence}=await tsImport('../server/services/maitianEvidence.ts',import.meta.url);
+    const input=video||source.includes('/')?path.resolve(source):source,cwd=process.cwd();
+    try{
+      process.chdir(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
+      send({type:'local-source',...collectEvidence(input,args.includes('--speech'),option('times')?.split(',').map(Number))});
+    }finally{process.chdir(cwd);}
+    return;
+  }
+  if (extra.length || new Set(flags.map(f=>f.split('=')[0])).size!==flags.length || flags.some(f => !['--help','--status','--start','--retry','--preview','--publish','--verify','--project','--ai','--article-draft'].includes(f) && !/^--(copy|cover|article)=.+/.test(f)) ||
+      (legacy && (direct||project||ai||video||copy||cover||article)) || (publish&&verify) || (direct && (preview||retry||statusOnly)) ||
+      (saveDraft&&(publish||verify||!source)) || (article&&(!source||!(saveDraft||publish||preview))) ||
+      (publish&&!source) || (verify&&(project||ai||video)) || (ai&&!publish&&!saveDraft&&!((video||article)&&preview)) ||
+      ((copy||cover)&&!video) || (video&&(project||(!publish&&!preview&&!saveDraft))) || (project&&(!source||retry||statusOnly)) ||
       (preview && (retry || detached || statusOnly)) || (statusOnly && (retry || detached)) ||
       (selection !== undefined && !selection.trim())) {
     throw new Error('参数无效，未开始上传。使用 --help 查看用法。');
   }
   if (args.includes('--help') || (!source && !statusOnly && !retry && !verify)) {
-    console.log('node scripts/maitian.mjs <工程包目录或 ID> [xhs,douyin,channels,gzh,bilibili,x] [--preview | --start]\nnode scripts/maitian.mjs <工程包或视频路径> [bilibili,xhs,douyin,channels] --publish [--ai] [--copy=文案.json] [--cover=主图.jpg]\nnode scripts/maitian.mjs <项目ID> --project --publish\nnode scripts/maitian.mjs [工程包] --verify\nnode scripts/maitian.mjs --status | --retry');
+    console.log('node scripts/maitian.mjs <工程包目录或 ID> [xhs,douyin,channels,gzh,bilibili,x] [--preview | --start]\nnode scripts/maitian.mjs <工程包或视频路径> [bilibili,xhs,douyin,channels] --publish [--ai] [--copy=文案.json] [--cover=主图.jpg]\nnode scripts/maitian.mjs <项目ID> --project --publish\nnode scripts/maitian.mjs [工程包] --verify\nnode scripts/maitian.mjs <成片或工程包> --article-source [--speech] [--times=3,15,30]\nnode scripts/maitian.mjs <成片或工程包> gzh --article=文章.json --preview | --article-draft | --publish （单篇发表，不群发）\nnode scripts/maitian.mjs --status | --retry');
     return;
   }
   let token;
   async function api(route, body) {
     const r = await fetch(home + '/api/' + route, {
-      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(route.endsWith('/export')?660000:18000),
+      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout((/\/(export|article)$/.test(route))?660000:18000),
       headers: body ? { 'content-type': 'application/json', 'x-workbench-token': token } : {},
       body: body ? JSON.stringify(body) : undefined,
     }).catch(() => { throw new Error('本地工作台未响应，请在原页查看进度，避免重复提交'); });
@@ -61,16 +74,31 @@ export async function handoff(args, legacy = false) {
     receipt:state.receipt, lastCheckFailed:state.lastCheckFailed, attention: state.attention, logs: state.logs.slice(-2),
   });
   if (statusOnly) {
-    send({ type: 'status', action:last?.action, network:last?.network, running: Boolean(last?.running), jobId: last?.jobId, states: last?.states.map(report) || [] });
+    send({ type: 'status', action:last?.action, articleMode:last?.articleMode, network:last?.network, running: Boolean(last?.running), jobId: last?.jobId, states: last?.states.map(report) || [] });
     return;
   }
   const defaults=['bilibili','xhs','douyin','channels'];
-  let platforms = ids || (direct || video || project ? defaults : legacy ? undefined : common);
-  if (direct && (!Array.isArray(platforms) || platforms.some(id=>![...defaults,'x'].includes(id)))) {
-    throw Error('指定的平台不支持视频直发，请检查平台名称');
+  let platforms = ids || (saveDraft||article ? ['gzh'] : direct || video || project ? defaults : legacy ? undefined : common);
+  if (direct && (!Array.isArray(platforms) || platforms.some(id=>![...defaults,'x','gzh'].includes(id)))) {
+    throw Error('指定的平台不支持直发，请检查平台名称');
   }
+  if (saveDraft && (platforms.length!==1 || platforms[0]!=='gzh') || article&&!platforms.includes('gzh'))
+    throw Error('存公众号草稿只能指定 gzh。文章参数必须指明公众号。');
+  if ((article||saveDraft||direct&&platforms.includes('gzh')) && auth.maitianArticle!==1)
+    throw Error('工作台尚未加载微信图文服务，未提交。');
+  const readCopy=file=>{
+    try {
+      const st=fs.lstatSync(file);
+      if(!st.isFile()||st.size>256000)throw Error();
+      const value=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(!value||typeof value!=='object'||Array.isArray(value))throw Error();
+      return value;
+    }catch{throw Error('文案文件无法读取，请检查 JSON 格式。');}
+  };
+  const manuscript=article&&readCopy(article);
   if (video) {
-    const meta=copy ? JSON.parse(fs.readFileSync(copy,'utf8')) : {};
+    const meta=copy ? readCopy(copy) : {};
+    if(manuscript)meta.article=manuscript;
     const local=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
     const actual=path.resolve(source), chosenCover=cover && path.resolve(cover);
     const { tsImport }=await import('tsx/esm/api');
@@ -82,7 +110,7 @@ export async function handoff(args, legacy = false) {
     } finally {process.chdir(cwd);}
   }
   if (project) {
-    const data=await api('maitian/bundles/export',{projectId:source,platforms});
+    const data=await api('maitian/bundles/export',{projectId:source,platforms,forArticle:Boolean(platforms.includes('gzh')&&(article||publish||saveDraft))});
     bundleDir=data.bundleDir;
   }
   if (verify && !source) {
@@ -91,9 +119,17 @@ export async function handoff(args, legacy = false) {
     platforms=last.states.filter(s=>s.receipt).map(s=>s.id);
     if (!platforms.length) throw Error('上次任务没有提交记录，未启动投稿');
   }
+  if (!video && !verify && platforms?.includes('gzh') && (article||publish||saveDraft)) {
+    const all=await api('maitian/bundles');
+    const b=all.find(v=>v.bundleDir===bundleDir||path.basename(v.bundleDir)===bundleDir);
+    if(!b?.updatedAt)throw Error('未找到对应工程包，已停止处理公众号。');
+    const made=await api('maitian/bundles/article',{bundleDir:b.bundleDir,expectedVersion:b.updatedAt,article:manuscript,ai});
+    bundleDir=made.bundleDir;
+  }
   if (preview) {
     const data = await api('maitian/bundles/validate', { bundleDir });
-    send({ type: 'preview', bundleDir, ...data.validation });
+    const folder=path.isAbsolute(bundleDir)?path.join(bundleDir,'图文'):null;
+    send({ type: 'preview', bundleDir, ...data.validation,...(folder && platforms?.includes('gzh') && fs.existsSync(path.join(folder,'公众号预览.html')) ? {articlePreview:path.join(folder,'公众号预览.html')}: {}) });
     if (!data.validation?.valid) process.exitCode = 2;
     return;
   }
@@ -120,19 +156,20 @@ export async function handoff(args, legacy = false) {
       // Recheck only the sites with past receipts for that bundle.
       const {receipts}=await api('maitian/publish/receipts',{bundleDir});
       const attached=last?.bundleDir===bundleDir ? last.states.filter(s=>s.receipt) : [];
-      platforms=[...new Set([...receipts,...attached].map(s=>s.id))].filter(id=>[...defaults,'x'].includes(id));
+      platforms=[...new Set([...receipts,...attached].map(s=>s.id))].filter(id=>[...defaults,'x','gzh'].includes(id));
       if (!platforms.length) throw Error('本工程包暂无提交记录，未打开投稿页');
     }
   }
   const started = direct ? await api('maitian/publish/release',{
     action:verify?'verify':'publish',bundleDir,platforms,expectedVersion,ai,
+    ...(platforms.includes('gzh')&&!verify?{articleMode:saveDraft?'draft':'publish'}:{}),
   }) : await api('maitian/publish/autofill', {
     bundleDir, platforms, mergeRetry: retry, previousJobId: retry ? last.jobId : undefined,
     cdpPort: legacy && process.env.CDP_PORT ? Number(process.env.CDP_PORT) : undefined,
   });
   let job = started.job;
   const jobId = job.jobId;
-  send({ type: 'started', jobId, action:job.action, platforms: job.states.map(s => s.id), reused: Boolean(job.reused), url: home + '/#maitian' });
+  send({ type: 'started', jobId, bundleDir, action:job.action, articleMode:job.articleMode, platforms: job.states.map(s => s.id), reused: Boolean(job.reused), url: home + '/#maitian' });
   if (detached) return;
   const seen = new Map();
   while (true) {
@@ -148,10 +185,10 @@ export async function handoff(args, legacy = false) {
   }
   const selected = platforms?.map(id => ({ xiaohongshu: 'xhs', twitter: 'x', yt: 'youtube', wechat: 'gzh', mp: 'gzh' }[id] || id));
   const targets=job.states.filter(s=>!selected||selected.includes(s.id));
-  const unresolved=targets.filter(s=>direct ? s.lastCheckFailed || !['审核中','已发布'].includes(s.status) : !['待你检查','需补充','审核中','已发布'].includes(s.status)).map(s=>s.id);
+  const unresolved=targets.filter(s=>saveDraft ? s.status!=='草稿已核对' : direct ? s.lastCheckFailed || !['审核中','已发布'].includes(s.status) : !['待你检查','需补充','审核中','已发布'].includes(s.status)).map(s=>s.id);
   const receipts=targets.filter(s=>s.receipt).map(s=>({id:s.id,...s.receipt}));
   send({ type:'done',jobId,unresolved,network:job.network,receipts,
-    published:direct && targets.length>0 && targets.every(s=>s.status==='已发布' && !s.lastCheckFailed),error:job.error });
+    draftVerified:saveDraft && targets.length===1 && targets[0].status==='草稿已核对',published:direct && !saveDraft && targets.length>0 && targets.every(s=>s.status==='已发布' && !s.lastCheckFailed),error:job.error });
   if (unresolved.length || job.error) process.exitCode = 2;
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

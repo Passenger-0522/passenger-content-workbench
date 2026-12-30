@@ -8,7 +8,7 @@ export const names: Record<Channel, string> = {
 export const domestic = (id: string) => id !== 'x' && id !== 'youtube';
 export const videoRequired = (id: string) => id !== 'x' && id !== 'gzh';
 export const defaultVideoChannels: Channel[] = ['bilibili','xhs','douyin','channels'];
-export const directChannels: Channel[] = [...defaultVideoChannels, 'x'];
+export const directChannels: Channel[] = [...defaultVideoChannels, 'x', 'gzh'];
 export const receiptLabels = {
   reserved: '提交待核验', submitted: '已提交待核验', review: '审核中', published: '已发布',
   rejected: '平台退回', uncertain: '结果待核验',
@@ -17,11 +17,12 @@ export interface PublicationReceipt {
   status: keyof typeof receiptLabels;
   url?: string; at: string; checkedAt?: string; ai?: boolean; evidence?: 'manager'|'platform'|'history';
 }
+export type ArticleMode = 'draft'|'publish';
 export type MaitianAction = 'fill'|'publish'|'verify';
 export const hasReceipt = (status: string) => Object.values<string>(receiptLabels).includes(status);
 export const humanReview = '待你检查';
 export const manualReview = '需补充';
-export const finished = (status: string) => hasReceipt(status) || [humanReview, manualReview, '待你发布', '已填写'].includes(status);
+export const finished = (status: string) => hasReceipt(status) || [humanReview, manualReview, '待你发布', '已填写', '草稿已核对', '需要本人确认'].includes(status);
 export const retryable = (status: string) => ['未登录', '异常', '上传超时', '已停止', '页面超时', '上传失败', '封面待补', '连接中断', '网络待确认', '需核对'].includes(status);
 
 export function platformDraft(b: any, id: string) {
@@ -90,7 +91,7 @@ export interface AutoFillPlatformState {
 export interface AutoFillJobSnapshot {
   jobId: string; bundleDir: string; name: string; cdpPort: number; running: boolean;
   startedAt: string; finishedAt?: string; error?: string;
-  action?: MaitianAction; ai?: boolean; states: AutoFillPlatformState[];
+  action?: MaitianAction; articleMode?: ArticleMode; ai?: boolean; states: AutoFillPlatformState[];
   network?: { region?: string; split?: 'active'|'restored'|'changed'|'failed'; probes?: number; renewed?: number; status: 'checking' | 'mainland' | 'other' | 'unknown' };
   reused?: boolean;
 }

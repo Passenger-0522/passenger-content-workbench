@@ -48,6 +48,12 @@ data/maitian-progress.json
 data/maitian-progress.json.*
 data/maitian-route.lock
 data/maitian-releases/
+**/maitian-wechat/
+**/maitian-evidence/
+**/wechat.env
+**/公众号预览.html
+**/公众号正文.html
+**/公众号文章.md
 
 # Local secrets, runtime state, logs & user media
 data/mobile_gateway_state.json

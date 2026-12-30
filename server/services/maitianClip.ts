@@ -12,6 +12,7 @@ import { release } from './redaction/policy.js';
 import { PrivacyError } from './redaction-gateway.js';
 import { makeCovers, extractCoverFrame } from './maitianCovers.js';
 import { getFfmpegPath } from './video.js';
+import { articleSpec,composeArticle,articleAssets } from './maitianArticle.js';
 import { identifyVideo } from './maitianVideo.js';
 import { buildSourceMarkdown, validateMaitianBundleObject } from './maitianBundle.js';
 
@@ -49,11 +50,14 @@ export function prepareClip(source:string, copy:any={}, ai=false, ids:Channel[]=
   if (!ids.length || ids.some(id=>!directChannels.includes(id)) || !fs.lstatSync(video).isFile()) throw new PrivacyError('请指定成片文件和支持的视频平台。',400);
   const ext=path.extname(video);
   const {identity,duration}=identifyVideo(video);
-  const {title,platforms}=clipCopy(path.basename(video,ext),copy,ids,duration);
+  const videoIds=ids.filter(id=>id!=='gzh');
+  const raw=copy.article??copy.platforms?.gzh;
+  const article=ids.includes('gzh')?articleSpec(raw,duration,identity,ai||copy.aiGenerated===true):undefined;
+  const {title,platforms}=videoIds.length?clipCopy(path.basename(video,ext),copy,videoIds,duration):{title:article.title,platforms:{}};
   const ff=getFfmpegPath();
-  const aiGenerated=ai || copy.aiGenerated===true;
+  const aiGenerated=ai || copy.aiGenerated===true || article?.aiGenerated===true;
   const inputs=cover ? [{file:path.resolve(cover),owner:''}] : [];
-  const key=createHash('sha256').update(JSON.stringify([identity,title,platforms,aiGenerated,inputs.map(i=>mediaDigest(i.file))])).digest('hex');
+  const key=createHash('sha256').update(JSON.stringify([identity,title,platforms,aiGenerated,inputs.map(i=>mediaDigest(i.file)),...(article?[article,raw?.coverAt??null]:[])])).digest('hex');
   const id='clip-'+key.slice(0,24),dir=bundleDirectory(id);
   if (fs.existsSync(dir)) {
     const existing=bundleConfig(dir);
@@ -61,8 +65,10 @@ export function prepareClip(source:string, copy:any={}, ai=false, ids:Channel[]=
       throw new PrivacyError('原工程包的视频已变动，已保留原稿。',409);
     // A previous preview can be edited by hand. Never send another
     // caption or per-platform cut in place of the one requested now.
+    const prior=article&&existing.articleDraft?articleAssets(dir,existing):null;
     if (existing.aiGenerated!==aiGenerated || existing.schedule ||
-        ids.some(id=>{
+        (article && (!prior || !isDeepStrictEqual(prior.article,article) || existing.articleDraft.assetDigest!==prior.digest)) ||
+        videoIds.some(id=>{
           const draft=existing.platforms?.[id];
           if (!draft || draft.video && draft.video!==existing.video) return true;
           const { covers,coverKeys,video,...fields }=draft;
@@ -81,15 +87,16 @@ export function prepareClip(source:string, copy:any={}, ai=false, ids:Channel[]=
       if (identifyVideo(clean).identity!==identity) throw new PrivacyError('封装前后的视频流不一致，未投稿。',422);
       fs.mkdirSync(path.join(out,'封面'),{mode:0o700});
       const frame=path.join(out,'frame.png');
-      if (!inputs.length && ids.some(id=>id!=='x')) {
+      if (!inputs.length && videoIds.some(id=>id!=='x')) {
         extractCoverFrame(clean,duration,frame,ff);
         inputs.push({file:frame,owner:''});
       }
-      const {covers,byPlatform}=makeCovers(out,inputs,ids,ff);
+      const {covers,byPlatform}=makeCovers(out,inputs,videoIds,ff);
       if (fs.existsSync(frame)) fs.unlinkSync(frame);
-      for (const platform of ids) Object.assign(platforms[platform],byPlatform[platform]);
-      const b=release('bundle',{version:1,id,name:title,video:'成片.mp4',durationSec:duration,covers,platforms,aiGenerated,coverFromVideo:!cover});
-      const text=release('bundle',buildSourceMarkdown({title,hasVideo:true,platforms}));
+      for (const platform of videoIds) Object.assign(platforms[platform],byPlatform[platform]);
+      const articleDraft=article?composeArticle(out,clean,article,covers,raw?.coverAt):undefined;
+      const b=release('bundle',{version:1,id,...(articleDraft?{articleDraft}:{}),name:title,video:'成片.mp4',durationSec:duration,covers,platforms,aiGenerated,coverFromVideo:!cover});
+      const text=release('bundle',buildSourceMarkdown({title,hasVideo:true,platforms,wechat:articleDraft}));
       fs.writeFileSync(path.join(out,'发布素材.md'),text,{mode:0o600,flag:'wx'});
       fs.writeFileSync(path.join(out,'publish.json'),JSON.stringify(b,null,2),{mode:0o600,flag:'wx'});
     });

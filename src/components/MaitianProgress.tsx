@@ -12,6 +12,7 @@ export function MaitianProgress({ job, busy, stop, focus, retry, verify }: {
   const needsCheck = (s: AutoFillPlatformState) => s.status === '需核对' || s.status === '上传失败' || (s.sent && !s.formDone);
   const fixes = job.states.filter(s => job.action!=='verify' && !s.receipt && retryable(s.status) && !needsCheck(s));
   const receipts = job.states.filter(s => s.receipt);
+  const draft=job.articleMode==='draft';
   const results = Boolean(receipts.length || job.action==='publish' || job.action==='verify');
   const online = job.states.filter(s=>!s.lastCheckFailed && s.status==='已发布' && s.receipt?.status==='published').length;
   const reviewing = job.states.filter(s=>!s.lastCheckFailed && s.status==='审核中' && s.receipt?.status==='review').length;
@@ -22,7 +23,7 @@ export function MaitianProgress({ job, busy, stop, focus, retry, verify }: {
       <div className="flex flex-wrap gap-3 justify-between items-center">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold break-words">{job.running ? '分发进行中' : '上次分发'} · {job.name}</h2>
-          <p aria-live="polite" className="text-muted mt-1">{results
+          <p aria-live="polite" className="text-muted mt-1">{draft ? (job.running?"正在保存微信草稿":job.states[0]?.status==="草稿已核对"?"草稿已核对 · 未发表、未群发":"微信草稿需查看 · 未发表") : results
             ? `${online} / ${job.states.length} 已发布 · ${reviewing} 审核中${job.states.length-online-reviewing>0?' · '+(job.states.length-online-reviewing)+(job.running?' 处理中':' 需查看'):''}`
             : `${ready} / ${job.states.length} 已填表${attention ? ' · '+attention+' 项需查看':''} · 未公开发布`}
             {job.network && <span> · {({ checking: '正检查国内出口', mainland: '国内检测站返回大陆出口', other: '检测站返回非大陆出口', unknown: '国内出口未确认' })[job.network.status]}</span>}
@@ -37,7 +38,7 @@ export function MaitianProgress({ job, busy, stop, focus, retry, verify }: {
       <div className="divide-y divide-[rgb(var(--border-subtle))]">
         {job.states.map(s => {
           const ready = finished(s.status), error = retryable(s.status) || s.status === '素材待补';
-          const wall = s.status === '等你验证';
+          const wall = ['等你验证','未登录','需要本人确认'].includes(s.status);
           const urgent = s.lastCheckFailed || wall || error || s.status === manualReview || (hasReceipt(s.status) && !['已发布','审核中'].includes(s.status));
           const Icon = wall ? QrCode : urgent ? AlertCircle : ready ? CheckCircle2 : LoaderCircle;
           const tip = s.receipt && hasReceipt(s.status) ? (s.attention?.at(-1) ||
@@ -49,10 +50,10 @@ export function MaitianProgress({ job, busy, stop, focus, retry, verify }: {
               <div className="flex items-center gap-2 min-w-[158px] mt-1">
                 <Icon size={15} className={urgent ? 'text-warning' : ready ? 'text-success' : 'animate-spin text-accent'}/>
                 <span className="font-semibold w-14">{s.name}</span>
-                <span className={urgent ? 'text-warning font-semibold' : ready ? 'text-success' : 'text-secondary'}>{s.lastCheckFailed?'核验未更新':s.status} {s.progress}</span>
+                <span className={urgent ? 'text-warning font-semibold' : ready ? 'text-success' : 'text-secondary'}>{s.lastCheckFailed&&s.receipt&&!wall?'核验未更新':s.status} {s.progress}</span>
               </div>
               <div className="flex-1 basis-56 min-w-0 mt-1 text-secondary break-words">
-                {s.lastCheckFailed ? (s.status==='网络待确认'?'本次线路未通过检测':'本次未取得新的核验结果')+'，保留上次回执，未重复提交' : tip}
+                {s.id==='gzh'&&s.logs.length?s.logs.at(-1)?.msg:s.lastCheckFailed&&s.receipt ? (s.status==='网络待确认'?'本次线路未通过检测':'本次未取得新的核验结果')+'，保留上次回执，未重复提交' : tip}
                 {s.receipt && <div className="text-[11px] text-muted mt-1">
                   {s.receipt.ai && <span>含 AI 生成内容 · </span>}{s.receipt.checkedAt?'核验于 ':'记录于 '}
                   {new Date(s.receipt.checkedAt||s.receipt.at).toLocaleString('zh-CN',{hour12:false})}
@@ -65,10 +66,10 @@ export function MaitianProgress({ job, busy, stop, focus, retry, verify }: {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {s.receipt?.url && <a className="btn-secondary text-accent px-2.5 py-1.5" href={s.receipt.url} target="_blank" rel="noopener noreferrer">作品链接<ArrowUpRight size={13}/></a>}
-                {s.tabId && !s.receipt && <button type="button" className={`${wall ? 'btn-primary' : 'btn-secondary'} px-2.5 py-1.5`} onClick={() => focus(s.tabId!)}>{wall ? '去验证' : '查看原页'}<ArrowUpRight size={13}/></button>}
+                {s.tabId && (!s.receipt||wall) && <button type="button" className={`${wall ? 'btn-primary' : 'btn-secondary'} px-2.5 py-1.5`} onClick={() => focus(s.tabId!)}>{wall ? '去验证' : '查看原页'}<ArrowUpRight size={13}/></button>}
                 {!job.running && !results && s.status === '需核对' && s.sent && s.tabId && s.videoStamp && ['xhs','douyin','channels'].includes(s.id) &&
                   <button type="button" disabled={busy} onClick={() => retry([s.id])} className="btn-secondary px-2.5 py-1.5">只核对原页</button>}
-                {!job.running && fixes.includes(s) && <button type="button" disabled={busy} onClick={() => retry([s.id])} className="btn-secondary px-2.5 py-1.5">{job.action==='publish'?'继续发布':label}</button>}
+                {!job.running && fixes.includes(s) && <button type="button" disabled={busy} onClick={() => retry([s.id])} className="btn-secondary px-2.5 py-1.5">{draft?'继续存稿':job.action==='publish'?'继续发布':label}</button>}
                 {!job.running && !results && (s.sent || ready || needsCheck(s)) && (
                   repeat === s.id ? <div className="flex items-center gap-2 text-warning">
                     <span>会再开一页{!['gzh','x'].includes(s.id) ? '并重传视频' : '并重新填入'}。</span>

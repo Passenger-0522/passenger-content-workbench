@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isIllustrated, validateArticle } from '../../../src/maitianArticle.js';
 import { platformDraft, coverKey } from '../../../src/maitian.js';
 import { getDataDir } from '../../db.js';
 import { PrivacyError } from '../redaction-gateway.js';
@@ -71,6 +72,15 @@ export function selectedMedia(source: any, ids: string[], coverOnly = false, dir
       if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(key) || typeof rel !== 'string' || !rel) throw forbidden();
       covers[key] = rel;
       coverKeys[ratio] = key;
+    }
+    if (id==='gzh' && isIllustrated(entry)) {
+      let a;
+      try { a=validateArticle(entry); } catch { throw forbidden(); }
+      for (const key of [a.master,...a.figures.map(f=>f.key)]) {
+        const file=source.covers?.[key];
+        if (typeof file!=='string'||!file) throw forbidden();
+        covers[key]=file;
+      }
     }
     platforms[id] = { ...entry, video, covers: keys, coverKeys };
   }
