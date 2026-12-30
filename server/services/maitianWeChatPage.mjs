@@ -21,15 +21,16 @@ export function wechatAction(step, proof, expectedOwner) {
     if(!enabled(e))return {kind:'blocked'};
     const link=e.closest('a[href]');
     if(link&&link.origin!==location.origin&&!/^(?:javascript:;?|javascript:void\(0\);?)$/i.test(link.getAttribute('href')))return {kind:'blocked'};
-    e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    if(!e.matches('.weui-desktop-icon-btn'))e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
     const r=e.getBoundingClientRect(),target=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
     if(!target||!e.contains(target))return {kind:'blocked'};
     e.click();
     return {kind:next};
   };
-  const matchBody=container=>{
+  const matchBody=(container,editing=false)=>{
     if(!container||container.querySelector('iframe,video,audio,object,embed,a[href]')||compact(container.textContent)!==proof.text)return false;
-    const imgs=[...container.querySelectorAll('img')];
+    const imgs=[...container.querySelectorAll('img')].filter(im=>!(editing&&im.className==='ProseMirror-separator'&&
+      !['src','data-src','srcset','data-original','onerror','onload'].some(k=>im.hasAttribute(k))));
     return imgs.length===proof.images.length&&imgs.every((im,i)=>{
       try{
         const u=new URL(im.getAttribute('data-src')||im.src,location.href);
@@ -56,7 +57,7 @@ export function wechatAction(step, proof, expectedOwner) {
   if(all(document,'.login__type__container__scan,.login__type__container,.login__qrcode,.login_panel,.login__box,input[type=password]').length||
      clean(document,'.weui-desktop-global__info,[class*=login] h4').some(e=>/^(登录|扫码登录|账号登录)$/.test(txt(e))))
     return {kind:'login'};
-  if(/扫码|扫一扫|验证身份|验证码|管理员确认|微信确认|安全验证|安全保护|手机确认/.test(label)||
+  if(/微信验证|扫码|扫一扫|验证身份|验证码|管理员确认|微信确认|安全验证|安全保护|手机确认/.test(label)||
      all(document,'.weui-desktop-dialog [class*=qrcode],.js_qrcode,.verify_qrcode,.qrcode_panel').length)return {kind:'confirm'};
   if(expectedOwner){
     const owners=clean(document,'.weui-desktop-account__nickname,.weui-desktop-account__name,.account_nickname,.account_meta .nickname,.weui-desktop-name');
@@ -65,19 +66,34 @@ export function wechatAction(step, proof, expectedOwner) {
   const title=compact(proof.title);
   const exact=(root,sel)=>all(root,sel).filter(e=>txt(e)===title);
   const rootTitle=single(all(document,'.title-editor__input .ProseMirror,#title-editor .ProseMirror,.ProseMirror[data-placeholder*="输入标题"],.title-editor__input[contenteditable=true],#title,input[name=title]'));
-  const rootBody=single(all(document,'#ueditor_0 .ProseMirror,.appmsg_edit_area .ProseMirror,.ProseMirror[contenteditable=true],#edui1_iframeholder [contenteditable=true]')
+  const modern=location.pathname==='/cgi-bin/appmsg';
+  const rootBody=single(all(document,modern?'.view.rich_media_content .ProseMirror':'#ueditor_0 .ProseMirror,.appmsg_edit_area .ProseMirror,.ProseMirror[contenteditable=true],#edui1_iframeholder [contenteditable=true]')
     .filter(e=>e!==rootTitle&&!e.closest('.title-editor__input,#title-editor,.digest-editor,.author-editor')));
   function sameDraft(){
-    if(txt(rootTitle)!==title||!matchBody(rootBody))return false;
+    if(txt(rootTitle)!==title||!matchBody(rootBody,true))return false;
     const digests=all(document,'textarea[name=digest],#js_description,#digest,.digest-editor .ProseMirror,.appmsg_edit_digest textarea')
       .filter(e=>e.matches('textarea,input,[contenteditable=true]'));
+    if(modern){
+      const description=single([...document.querySelectorAll('textarea#js_description,input#js_description')]);
+      if(!description||txt(description)!==compact(proof.digest))return false;
+    }
     if(digests.some(e=>txt(e)!==compact(proof.digest)))return false;
     const extra=clean(document,'.appmsg_item,.weui-desktop-appmsg__item,.appmsg_preview_item,.appmsg_preview .js_appmsg_item');
     if(extra.length>1 || clean(document,'.js_dirty,.save-failed,[data-unsaved=true]').length)return false;
     return !clean(document,'.appmsg_edit_area label,.appmsg_edit_area [role=switch],.weui-desktop-form label').some(e=>
       /原创声明|声明原创|定时发表|付费阅读/.test(txt(e))&&(e.getAttribute('aria-checked')==='true'||e.querySelector('input:checked')));
   }
+  // Only the exact second dialog after a checked, locked non-notifying
+  // first click. Never reuse the original submit control in this state.
+  const nonBroadcast=modern&&label==='发表未开启群发通知内容将展示在公众号主页，若允许平台推荐，内容有可能被推荐至看一看或其他推荐场景。查看详情继续发表取消';
+  if(step==='continue'){
+    if(!nonBroadcast||!sameDraft()||!declared()||modal.querySelector('input,[role=switch],select'))return {kind:'unsafe'};
+    const next=button(modal,/^继续发表$/);
+    return next?.matches('button.weui-desktop-btn_primary')?click(next,'continued'):{kind:'unsafe'};
+  }
   if(step==='status'){
+    if(nonBroadcast)return {kind:'continue'};
+    if(/继续发表|开启群发通知|确认群发/.test(label))return {kind:'unsafe'};
     if(/发表失败|审核失败|审核不通过/.test(label))return {kind:'rejected'};
     if(/已提交审核|审核中/.test(label))return {kind:'review'};
     if(/发表成功|已发表|发布成功/.test(label)||clean(document,'.weui-desktop-toast,.weui-desktop-tips,.weui-desktop-msg__title,.success,[role=status]').some(e=>/发表成功|发布成功/.test(txt(e))))return {kind:'submitted'};
@@ -85,7 +101,7 @@ export function wechatAction(step, proof, expectedOwner) {
   }
   if(step==='records'){
     if(modal)return {kind:'blocked'};
-    const items=clean(document,'.weui-desktop-mass,.weui-desktop-mass__item,.publish_record,.publish_list_item,.js_publish_item,.mass_item,.weui-desktop-publish__item,[class*=publish-record],[class*=publish_item],tr,li,article')
+    const items=clean(document,'.publish_record_index .publish_hover_content,.weui-desktop-mass__content,.weui-desktop-mass,.weui-desktop-mass__item,.publish_record,.publish_list_item,.js_publish_item,.mass_item,.weui-desktop-publish__item,[class*=publish-record],[class*=publish_item],tr,li,article')
       .filter(row=>exact(row,'a,[class*=title],h3,h4').length&&
         (/已发表|发表成功|审核中|审核失败|已发布|发表失败|审核不通过|已删除|已封禁|发布成功/.test(txt(row))||
          row.closest('[class*=mass_list],[class*=publish_list],[class*=publish-record],.weui-desktop-mass__list')));
@@ -96,7 +112,11 @@ export function wechatAction(step, proof, expectedOwner) {
       const status=txt(row).replaceAll(title,'');
       if(/审核失败|审核不通过|发表失败|已删除|已封禁/.test(status))return {kind:'rejected'};
       if(/审核中|审核等待/.test(status))return {kind:'review'};
-      const links=[...new Set(exact(row,'a[href]').filter(n=>n.origin===location.origin&&/^\/s(?:\/|$)/.test(n.pathname)).map(n=>n.href))];
+      if(!/已发表|发表成功|已发布|发布成功/.test(status))return {kind:'matched'};
+      const links=[...new Set(exact(row,'a[href]').filter(n=>/^(https?:)$/.test(n.protocol)&&n.host===location.host&&
+        !n.username&&!n.password&&/^\/s(?:\/|$)/.test(n.pathname)&&
+        ![...new URL(n.href).searchParams.keys()].some(k=>/^(tempkey|ticket|preview|token|authkey|pass_ticket|key|uin|appmsgid|access_token)$/i.test(k)))
+        .map(n=>n.href.replace(/^http:/,'https:')))];
       if(links.length===1)return {kind:'found',url:links[0]};
       return {kind:'matched'};
     }
@@ -104,9 +124,31 @@ export function wechatAction(step, proof, expectedOwner) {
     if(link&&!link.closest('[aria-current=page],.selected,.is_selected,.weui-desktop-menu__item_selected'))return click(link,'records-open');
     return {kind:'missing'};
   }
+  if(['drafts','hover','edit'].includes(step)&&!modal&&!rootTitle){
+    const recent=exact(document,'a.weui-desktop-publish__cover__title').filter(n=>{
+      const panel=n.closest('.weui-desktop-panel');
+      return panel&&txt(panel).includes('全部草稿')&&!txt(panel).includes('发表记录')||
+        location.pathname==='/cgi-bin/appmsgdraft'&&!n.closest('.publish_record_index');
+    });
+    if(recent.length>1)return {kind:'ambiguous'};
+    if(recent.length){
+      const card=recent[0].closest('.weui-desktop-card');
+      if(!card||all(card,'a.weui-desktop-publish__cover__title').length!==1)return {kind:'blocked'};
+      if(step==='drafts')return {kind:'recent'};
+      if(step==='hover'){
+        card.scrollIntoView({block:'center',behavior:'instant'});
+        const r=card.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+        return card.contains(document.elementFromPoint(x,y))?{kind:'hover',x,y}:{kind:'blocked'};
+      }
+      const actions=clean(card,'a.weui-desktop-icon-btn').filter(n=>compact(n.parentElement.textContent)==='编辑');
+      if(!actions.length)return {kind:'missing'};
+      return actions.length===1?click(actions[0],'editing'):{kind:'ambiguous'};
+    }
+  }
+  if(step==='hover')return {kind:'none'};
   if(step==='drafts'){
     if(modal)return {kind:'blocked'};
-    const go=button(document,/^(草稿箱|图文草稿)$/);
+    const go=button(document,/^(草稿箱|图文草稿|全部草稿)$/);
     if(go&&!go.closest('[aria-current=page],.selected,.is_selected,.weui-desktop-menu__item_selected'))return click(go,'drafts-open');
     return {kind:'missing'};
   }
@@ -123,16 +165,39 @@ export function wechatAction(step, proof, expectedOwner) {
     const parent=card.closest('.weui-desktop-card,.weui-desktop-appmsg,.appmsg,.draft_item,article')||card;
     const edit=button(parent,/^(编辑|继续编辑|编辑图文)$/)||
       single(clean(parent,'[title="编辑"],[aria-label="编辑"],a[href*="appmsg_edit"]'));
+    if(!edit&&top?.matches('a.weui-desktop-publish__cover__title'))return {kind:'blocked'};
     if(!top||!edit&&!top.closest('a[href*="appmsg_edit"]')&&!top.closest('.weui-desktop-appmsg__cover,.weui-desktop-card__inner,[role=button]'))return {kind:'blocked'};
     return click(edit||top.closest('a,[role=button]')||top,'editing');
   }
   if(!sameDraft())return {kind:rootTitle?'mismatch':'missing'};
   if(step==='editor')return {kind:'editor'};
+  // Do not infer a declaration from the manuscript or its disclosure footer.
+  function declared(){
+    if(!proof.aiGenerated||!modern)return true;
+    const ui=clean(document,'div,span,label,p,section,li').filter(n=>n.textContent.includes('创作来源'));
+    return ui.some(n=>!n.querySelector('.ProseMirror,textarea')&&txt(n).includes('创作来源含AI生成内容'));
+  }
+  if(step==='source'){
+    if(declared()&&!modal)return {kind:'declared'};
+    if(!modal){
+      const link=single(clean(document,'a,button,[role=button],span').filter(n=>txt(n)==='去声明'&&
+        [n.parentElement,n.parentElement?.parentElement,n.parentElement?.parentElement?.parentElement]
+          .some(p=>/^创作来源.{0,36}去声明/.test(txt(p)))));
+      return link?click(link,'source-open'):{kind:'blocked'};
+    }
+    if(!/创作来源/.test(label)||/同意|授权|原创声明|群发/.test(label))return {kind:'blocked'};
+    const ai=single(all(modal,'label').filter(n=>txt(n)==='含AI生成内容'));
+    const box=ai?.querySelector('input[type=radio],input[type=checkbox]');
+    if(!box||box.disabled||box.indeterminate||[...modal.querySelectorAll('input:checked')].some(i=>i!==box))return {kind:'blocked'};
+    if(!box.checked)return click(ai,'source-chosen');
+    return click(button(modal,/^(确认|确定|完成)$/),'source-saved');
+  }
+  if(!declared())return {kind:'blocked'};
   if(!modal){
     if(step!=='panel')return {kind:'missing'};
     // Only the regular editor's settings opener. Never a mass send button,
     // generic submit on a page we did not create, or native browser dialog.
-    const triggers=clean(document,'#js_send_publish,#js_send_publish_btn,#js_submit[aria-haspopup=dialog],.appmsg_edit_action button,.appmsg_edit_action .weui-desktop-btn,.appmsg_edit_action a,.appmsg_edit_footer button,.editor-bottom-bar button,button[aria-haspopup=dialog],[role=button][aria-haspopup=dialog],a[aria-haspopup=dialog]')
+    const triggers=clean(document,'.tool_bar #js_send > button[type=button],#js_send_publish,#js_send_publish_btn,#js_submit[aria-haspopup=dialog],.appmsg_edit_action button,.appmsg_edit_action .weui-desktop-btn,.appmsg_edit_action a,.appmsg_edit_footer button,.editor-bottom-bar button,button[aria-haspopup=dialog],[role=button][aria-haspopup=dialog],a[aria-haspopup=dialog]')
       .filter(e=>enabled(e)&&/^(发表|发布|发表设置|发布设置|发表文章)$/.test(txt(e))&&!e.closest('form[action*="mass"]'));
     const open=single(triggers)||(!triggers.length&&location.pathname.endsWith('/appmsg_edit') &&
       !clean(document,'button,[role=button]').some(n=>/群发/.test(txt(n)))?button(document,/^发表$/):null);
@@ -145,6 +210,31 @@ export function wechatAction(step, proof, expectedOwner) {
   if(/定时至|定时于|群发并发表|发表并群发|确认群发|确定群发|发送给全部|付费阅读已开启|多图文|确认原创|声明原创|勾选.*同意|风险提示/.test(label))return {kind:'blocked'};
   const modalTitles=all(modal,'.weui-desktop-appmsg__title,.appmsg_title,.article-title');
   if(modalTitles.length>1||modalTitles.some(e=>txt(e)!==title))return {kind:'mismatch'};
+  if(modern||modal.querySelector('.mass_send__notify')){
+    // WeChat's native inputs can be transparent. Check the actual inputs,
+    // rendered switch and field labels separately, including the hidden state.
+    const controls=[...modal.querySelectorAll('input')];
+    const [notify,timer]=controls;
+    const field=n=>n?.closest('.weui-desktop-form__control-group');
+    if(!modern||controls.length!==2||controls.some(i=>i.type!=='checkbox'||i.disabled||i.indeterminate||
+        !i.getClientRects().length||getComputedStyle(i).visibility!=='visible')||
+        notify!==modal.querySelector('.mass_send__notify input')||!txt(field(notify)).startsWith('群发通知')||
+        txt(field(timer))!=='定时发表'||timer.checked||!/^发表群发通知/.test(label))return {kind:'unsafe'};
+    const track=notify.nextElementSibling;
+    if(!visible(track))return {kind:'unsafe'};
+    if(step==='choose'&&notify.checked){
+      const r=track.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+      if(!hit||!notify.closest('.mass_send__notify').contains(hit))return {kind:'unsafe'};
+      notify.click();
+      return {kind:'disabled'};
+    }
+    if(notify.checked||txt(field(notify))!=='群发通知'||modal.querySelector('input:checked,[aria-checked=true]')||
+       getComputedStyle(track).backgroundColor!=='rgb(177, 178, 179)'||
+       !/^发表群发通知北京时间\d{1,2}月\d{1,2}日还有\d+次通知次数定时发表发表取消$/.test(label)||label.includes('分组通知'))return {kind:'unsafe'};
+    const publish=button(modal,/^发表$/);
+    if(!publish?.matches('button.weui-desktop-btn_primary'))return {kind:'unsafe'};
+    return step==='commit'?click(publish,'clicked'):{kind:'safe'};
+  }
   const switches=clean(modal,'[role=switch],[role=checkbox],input[type=checkbox],.weui-desktop-switch,.weui-desktop-form__check-label,.weui-desktop-switch__label,label').filter(e=>{
     const field=e.closest('label,.weui-desktop-form__control-group,.weui-desktop-form__check-label,.form-item,.switch-row')||e.parentElement;
     return /群发通知|通知粉丝|发送通知给粉丝|群发给粉丝|推送给粉丝/.test(compact(e.getAttribute('aria-label'))||txt(field));

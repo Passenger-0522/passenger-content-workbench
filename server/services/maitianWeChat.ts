@@ -155,7 +155,7 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
   signal.throwIfAborted();
   const want=prior?wechatNews(article,local):await prepareDraft(ctx,local,save);
   if(mode==='draft')return {draft:true};
-  const proof=newsProof(want);
+  const proof=newsProof(want,article.aiGenerated);
   const checkDraft=()=>checkRemote(account,local,want);
   let reserved=!!prior,accepted=false;
   const reserve=async()=>{
@@ -201,14 +201,20 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
 
   let candidate=prior?.url;
   let last:ReleaseRow['status']|undefined;
-  for(const ms of ctx.pauseMs||[0,1600,3200,5400,8500,12500,18000]){
+  for(const ms of ctx.pauseMs||[0,2000,5000,9000,15000,22000,30000,45000,60000,90000]){
     signal.throwIfAborted();
     if(ms)await delay(ms,undefined,{signal});
     await guard(false);
     if(!candidate){
       const found=local.method==='api'?await fromOfficial(account,local,want):await portal.find(proof);
       if(found?.status==='rejected')return {row:record('rejected')};
-      if(found?.status)last=found.status;
+      if(found?.status){
+        if(found.status==='review'&&last!=='review'){
+          record('review');
+          ctx.progress('核验中','微信审核中，等待正式链接，临时预览不会作为发表回执。');
+        }
+        last=found.status;
+      }
       candidate=publicWechatLink(found?.url);
     }
     if(candidate&&await portal.live(candidate,proof))return {row:record('published',candidate)};

@@ -32,7 +32,7 @@ export function officialAccount(signal,guard){
     }
     if(op==='draft/add'){
       if(value.articles?.length!==1)throw Error('single item expected');
-      const items=value.articles.map(a=>({...a,content:a.content.replaceAll('/0?wx_fmt=jpeg','/640?wx_fmt=jpeg')}));
+      const items=value.articles.map(a=>({...a,content:a.content.replaceAll('/0?wx_fmt=jpeg','/640?wx_fmt=jpeg')+'<mp-style-type data-value="10000"></mp-style-type>' }));
       fs.writeFileSync(file,JSON.stringify({news_item:items}),{flag:'wx',mode:0o600});
       return {media_id:'fake-draft'};
     }
@@ -94,12 +94,46 @@ function composePage(news,mode){
     'document.querySelector("#final").onclick=async()=>{window.wxClicks++;await window.fakeSubmit(document.querySelector("#notify")?.checked===true);'+
     'const state=document.querySelector("[role=dialog]");state.innerHTML="管理员扫码确认";setTimeout(()=>{state.innerHTML="发表成功"},1100)}};</script></body>';
 }
+function currentHome(news,stage){
+  const link=stage==='review'?'https://mp.weixin.qq.com/s?tempkey=demo':testLink.replace('https:','http:');
+  return '<style>.weui-desktop-card{padding:20px}.weui-desktop-card:not(:hover) .edit{visibility:hidden}</style>'+
+    '<section class="weui-desktop-panel">全部草稿<div class="weui-desktop-card">'+
+    '<a class="weui-desktop-publish__cover__title" href="/s/preview"><span>'+news.title+'</span></a>'+
+    '<span class="edit"><a class="weui-desktop-icon-btn" href="/cgi-bin/appmsg" target="_blank">编辑</a></span></div></section>'+
+    (stage?'<div class="publish_record_index">近期发表记录<div class="weui-desktop-mass__content"><div class="publish_hover_content">'+
+      (stage==='review'?'审核中':'已发表')+'<a class="weui-desktop-mass-appmsg__title" href="'+link+'"><span>'+news.title+'</span></a></div></div></div>':'');
+}
+function currentEditor(news){
+  return `<style>.weui-desktop-dialog,.dialog{position:fixed;inset:20%;background:white;z-index:9}
+  input+span{display:inline-block;width:36px;height:20px;background:rgb(177,178,179)}input:checked+span{background:green}</style>
+  <div class="title-editor__input"><div class="ProseMirror">${news.title}</div></div>
+  <div class="view rich_media_content"><div class="ProseMirror" contenteditable="true">${news.content.replaceAll('<img ','<img class="ProseMirror-separator"><img ')}</div></div>
+  <textarea id="js_description">${news.digest}</textarea>
+  <div id="source">创作来源<a href="#" id="declare">去声明</a></div>
+  <div class="tool_bar"><div id="js_send"><button type="button" id="openPanel">发表</button></div></div>
+  <template id="options">发表<div class="weui-desktop-form__control-group">群发通知<label class="mass_send__notify"><input type="checkbox" id="notify" checked><span></span></label></div>
+  北京时间12月30日还有1次通知次数<div class="weui-desktop-form__control-group">定时发表<input type="checkbox" id="timer"><span></span></div>
+  <button class="weui-desktop-btn_primary" id="publish">发表</button><button>取消</button></template>
+  <div class="weui-desktop-dialog" hidden id="modal"></div>
+  <script>
+    declare.onclick=()=>{modal.hidden=false;modal.innerHTML='创作来源<label><input type="radio">含AI生成内容</label><button id="save">确认</button>';
+      save.onclick=()=>{if(modal.querySelector('input').checked){source.innerText='创作来源 含 AI 生成内容';modal.hidden=true;modal.innerHTML=''}}};
+    openPanel.onclick=()=>{modal.hidden=false;modal.innerHTML=options.innerHTML;
+      publish.onclick=async()=>{await window.fakeSubmit(notify.checked||timer.checked);
+        modal.innerHTML='发表 未开启群发通知 内容将展示在公众号主页，若允许平台推荐，内容有可能被推荐至看一看或其他推荐场景。查看详情<button id="proceed" class="weui-desktop-btn_primary">继续发表</button><button>取消</button>';
+        proceed.onclick=async()=>{await window.fakeContinue();modal.className='dialog';modal.innerText='微信验证 扫码后，请联系管理员进行验证';
+          setTimeout(()=>location.replace('/cgi-bin/home'),1600)}
+      }};
+  </script>`;
+}
 export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,base,restart,shot}){
   let attempts=0,notices=0,abroad=false;
   const errors=[],events=[];
   const read=()=>JSON.parse(fs.readFileSync(path.join(data,'fixture-news.json'),'utf8')).news_item[0];
   const ops=()=>fs.readFileSync(path.join(data,'fixture-calls.txt'),'utf8').trim().split('\n');
   await editor.unrouteAll({behavior:'wait'});
+  let continues=0,reads=0;
+  await editor.exposeFunction('fakeContinue',()=>{continues++});
   await editor.exposeFunction('fakeSubmit',mass=>{attempts++;if(mass)notices++;});
   await editor.route('**/*',route=>{
     const request=route.request(),u=new URL(request.url());
@@ -109,7 +143,9 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
     if(u.hostname==='myip.ipip.net')return render('当前 IP：192.0.2.1 来自于：'+(abroad?'新加坡':'中国 浙江'));
     if(u.hostname!=='mp.weixin.qq.com'){errors.push(u.hostname);return route.abort();}
     events.push(u.pathname);
-    if(u.pathname==='/')return render('<a href="/cgi-bin/drafts">草稿箱</a><a href="/cgi-bin/records">发表记录</a>');
+    if(u.pathname==='/')return render(currentHome(read(),continues?(++reads===1?'review':'published'):null));
+    if(u.pathname==='/cgi-bin/home')return render(currentHome(read(),'review'));
+    if(u.pathname==='/cgi-bin/appmsg')return render(currentEditor(read()));
     if(u.href===testLink)return render(composePage(read(),'live'));
     return render(composePage(read(),({'/cgi-bin/drafts':'draft','/cgi-bin/appmsg_edit':'edit','/cgi-bin/records':'records'})[u.pathname]||'login'));
   });
@@ -164,6 +200,7 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   const submission=await cli(...args,d,'gzh','--publish');
   assert(submission.some(e=>e.state?.status==='等你验证'));
   const result=submission.at(-1);
+  assert.equal(continues,1);assert(reads>=2);assert(!events.includes('/s/preview'));
   assert.equal(result.published,true);assert.equal(attempts,1);assert.equal(notices,0);assert.equal(result.receipts[0].url,testLink);
   assert.equal(ops().filter(n=>n==='draft/add').length,1);
   const initial=ops();await restart();
@@ -186,6 +223,34 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
     else assert(['unsafe','blocked','mismatch','confirm'].includes(await check('commit')));
     assert.equal(await edit.evaluate(()=>window.wxClicks),0);
   }
+  await edit.goto('https://mp.weixin.qq.com/cgi-bin/appmsg');
+  await edit.evaluate(()=>{
+    const body=document.querySelector('.rich_media_content .ProseMirror');
+    window.testProof={title:document.querySelector('.title-editor__input').innerText,digest:document.querySelector('#js_description').value,
+      text:body.textContent.replace(/\s/g,''),images:[...body.querySelectorAll('img[src]')].map(i=>new URL(i.src).pathname),aiGenerated:true};
+  });
+  assert.equal(await check('panel'),'blocked');
+  await edit.evaluate(()=>document.querySelector('#source').innerText='创作来源 含AI生成内容');
+  assert.equal(await check('panel'),'opening');
+  assert.equal(await check('commit'),'unsafe');
+  assert.equal(await check('choose'),'disabled');
+  assert.equal(await check('check'),'safe');
+  await edit.evaluate(()=>document.querySelector('#timer').checked=true);
+  assert.equal(await check('commit'),'unsafe');
+  await edit.evaluate(()=>{document.querySelector('#timer').checked=false;document.querySelector('#notify').indeterminate=true});
+  assert.equal(await check('commit'),'unsafe');
+  await edit.evaluate(()=>{document.querySelector('#notify').indeterminate=false;document.querySelector('#notify').checked=true});
+  assert.equal(await check('commit'),'unsafe');
+  await edit.evaluate(()=>document.querySelector('#modal').innerHTML='已开启群发通知<button class="weui-desktop-btn_primary">继续发表</button>');
+  assert.equal(await check('continue'),'unsafe');
+  await edit.evaluate(()=>document.querySelector('.ProseMirror-separator').setAttribute('data-src','https://example.invalid/a'));
+  assert.equal(await check('editor'),'mismatch');
+  await edit.setContent(currentHome(news,'published').replace('http://mp.weixin.qq.com/s/mock-article-123456','https://mp.weixin.qq.com/s?tempkey=demo'));
+  assert.equal(await check('records'),'matched');
+  await edit.setContent(currentHome(news,'review'));assert.equal(await check('records'),'review');
+  await edit.setContent(currentHome(news,'published')+currentHome(news,'published'));
+  assert.equal(await check('records'),'ambiguous');assert.equal(await check('drafts'),'ambiguous');
+  assert.equal(continues,1);
   await edit.setContent(composePage(news,'login'));assert.equal(await check('edit'),'login');
   await edit.setContent(composePage(news,'multiple'));assert.equal(await check('edit'),'ambiguous');
   assert.equal(attempts,1);assert.equal(notices,0);

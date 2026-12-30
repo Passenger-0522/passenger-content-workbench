@@ -9,7 +9,7 @@ import { runArticle,type ArticleJob } from '../server/services/maitianWeChat';
 import { prepareWechatAuthorization,verifiedWechatFlow,officialAccount,serviceProbe,WechatPause,wechatNews,matchesNews,newsProof,canFreePublish } from '../server/services/maitianWeChatApi';
 import { publicWechatLink,readReceipt,validWorkUrl,bundleReceipts } from '../server/services/maitianReceipts';
 import { parseArticleAnswer } from '../server/services/maitianArticleWriter';
-import { handoff } from '../scripts/maitian.mjs';
+import { handoff,articleTool } from '../scripts/maitian.mjs';
 
 const body=['## 到渡口','下午绕到小路上才发现，坐在桥下只能看见水面，想看清整条河，还得从第二级台阶走上去，朝石桥的方向看',
   '## 走过桥','我在桥头停了一会，迎面走来的两个人各提一把伞，风顺着桥洞钻过来，他们把伞往前倾了倾，正好让出后面的旧屋',
@@ -99,7 +99,11 @@ describe('单篇公众号图文',()=>{
     expect(matchesNews({...want,content:resized},want)).toBe(true);
     expect(matchesNews(want,{...want,content:resized})).toBe(true);
     expect(newsProof(want).imagePaths[0]).toEqual(['/mmbiz_jpg/wxframe1/0','/mmbiz_jpg/wxframe1/640']);
+    const marker='<mp-style-type data-value="10000"></mp-style-type>';
+    expect(matchesNews({...want,content:resized+marker},want)).toBe(true);
     for(const changed of [
+      resized+marker+marker,resized+marker.replace('10000','1'),resized+marker.replace('></','>正文</'),
+      resized+marker.replace('data-value','onclick'),resized+'<mp-video></mp-video>',
       resized.replace('/640?','/641?'),resized.replace('/640?','/640/extra?'),
       resized.replace('wxframe1','wxframe2'),resized.replace('wxframe1','other'),
       resized.replace('mmbiz_jpg','mmbiz_png'),resized.replace('mmbiz.qpic.cn','mmbiz.qpic.cn.invalid'),
@@ -205,6 +209,35 @@ describe('单篇公众号图文',()=>{
     state.block=true;await expect(run()).rejects.toThrow('线路');expect(readReceipt('gzh',source)).toBeUndefined();
     state.limit=0;await expect(canFreePublish(ctx.account)).rejects.toThrow('额度');
     expect(calls).not.toContain('freepublish/submit');expect(state.publishClicks).toBe(0);
+  });
+  it('Gemini 单篇工具严格锁定版本、标题与公众号，有回执只核验',async()=>{
+    const spec={bundle:'article-test',title:'河堤上的路灯',version:'v1'};
+    let previous=false;
+    const submitted:any[]=[];
+    const job={jobId:'sample',states:[{id:'gzh',status:'已发布',receipt:{status:'published',url:valid}}],action:'publish',running:false};
+    const api=async(route:string,data:any)=>{
+      if(route==='maitian/bundles')return [{bundleDir:spec.bundle,updatedAt:spec.version,publishJson:{
+        articleDraft:{format:'illustrated-v1',body:'晚霞',title:spec.title}
+      }}];
+      if(route==='maitian/publish/receipts')return {receipts:previous?[{id:'gzh',status:'reserved'}]:[]};
+      if(route==='maitian/publish/job')return {job};
+      if(route!=='maitian/publish/release')throw Error(route);
+      submitted.push(data);return {job};
+    };
+    const run=(args:any)=>articleTool('wechat_publish_single',args,api);
+    for(const args of [{...spec,notify:true},{...spec,massSend:false},{...spec,version:'old'},{...spec,title:'另一篇'},{...spec,bundle:'../../tmp'}])
+      await expect(run(args)).rejects.toThrow();
+    expect(await articleTool('wechat_find',{query:'晚霞'},api)).toMatchObject({count:1,matches:[spec]});
+    await expect(articleTool('wechat_status',{jobId:'different'},api)).rejects.toThrow();
+    expect(submitted).toHaveLength(0);
+    await run(spec);
+    previous=true;
+    await run(spec);
+    expect(submitted).toEqual([{bundleDir:spec.bundle,expectedVersion:'v1',platforms:['gzh'],action:'publish',articleMode:'publish'},
+      {bundleDir:spec.bundle,expectedVersion:'v1',platforms:['gzh'],action:'verify'}]);
+    expect(await articleTool('wechat_status',{jobId:'sample'},api)).toMatchObject({verified:true,link:valid});
+    Object.assign(job.states[0],{lastCheckFailed:true});
+    expect(await articleTool('wechat_status',{jobId:'sample'},api)).toMatchObject({verified:false,link:undefined});
   });
   it('公众号服务端独立检查出口，浏览器直连不能替代接口线路',()=>{
     const enc=(v:string)=>new TextEncoder().encode(v);

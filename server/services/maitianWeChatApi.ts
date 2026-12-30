@@ -269,7 +269,11 @@ export function decodeText(s:string) {
 }
 export const compact=(s:string)=>s.normalize('NFC').replace(/[\s\u200b\ufeff]/g,'');
 export function markupProof(html:string){
-  if(typeof html!=='string'||html.length>500000||/<(?:iframe|video|audio|script|a|object|form|style|input|embed|mp-[\w-]+)\b|\son[a-z]+\s*=/i.test(html))return;
+  if(typeof html!=='string'||html.length>500000)return;
+  // The web editor inserts one inert marker on autosave. Reject all other
+  // mp-* elements, attributes, marker payloads and duplicates as before.
+  html=html.replace('<mp-style-type data-value="10000"></mp-style-type>','');
+  if(/<(?:iframe|video|audio|script|a|object|form|style|input|embed|mp-[\w-]+)\b|\son[a-z]+\s*=/i.test(html))return;
   const images=Array.from(html.matchAll(/<img\b[^>]*>/gi),m=>decodeText(
     /(?:^|\s)data-src\s*=\s*["']([^"']+)["']/i.exec(m[0])?.[1]||/(?:^|\s)src\s*=\s*["']([^"']+)["']/i.exec(m[0])?.[1]||''));
   const text=compact(decodeText(html.replace(/<[^>]*>/g,'')));
@@ -295,10 +299,10 @@ export function matchesNews(got:any,want:ReturnType<typeof wechatNews>,crop=true
   return Boolean(one&&two&&one.text===two.text&&one.images.length===two.images.length&&
     one.images.every((image,i)=>variants(two.images[i]).includes(image)));
 }
-export function newsProof(want:ReturnType<typeof wechatNews>){
+export function newsProof(want:ReturnType<typeof wechatNews>,aiGenerated=false){
   const proof=markupProof(want.content);
   if(!proof)pause('图文内容校验失败。');
-  return {title:want.title,digest:want.digest,...proof,imagePaths:proof.images.map(variants)};
+  return {aiGenerated,title:want.title,digest:want.digest,...proof,imagePaths:proof.images.map(variants)};
 }
 export type NewsProof=ReturnType<typeof newsProof>;
 export async function canFreePublish(w:OfficialAccount){
