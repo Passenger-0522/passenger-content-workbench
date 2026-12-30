@@ -44,6 +44,7 @@ export async function handoff(args, legacy = false) {
     throw new Error('参数无效，未开始上传。使用 --help 查看用法。');
   }
   if (args.includes('--help') || (!source && !statusOnly && !retry && !verify)) {
+    console.log('小红书只上传、填表并保留编辑页，最后由本人手动发布。--verify 只核验。');
     console.log('node scripts/maitian.mjs <工程包目录或 ID> [xhs,douyin,channels,gzh,bilibili,x] [--preview | --start]\nnode scripts/maitian.mjs <工程包或视频路径> [bilibili,xhs,douyin,channels] --publish [--ai] [--copy=文案.json] [--cover=主图.jpg]\nnode scripts/maitian.mjs <项目ID> --project --publish\nnode scripts/maitian.mjs [工程包] --verify\nnode scripts/maitian.mjs <成片或工程包> --article-source [--speech] [--times=3,15,30]\nnode scripts/maitian.mjs <成片或工程包> gzh --article=文章.json --preview | --article-draft | --publish （单篇发表，不群发）\nnode scripts/maitian.mjs --status | --retry');
     return;
   }
@@ -68,8 +69,10 @@ export async function handoff(args, legacy = false) {
   const ids = selection ? (selection.trim().startsWith('[') ? JSON.parse(selection) : selection.split(',').map(s => s.trim())) : undefined;
   if (ids && (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string'))) throw new Error('请指定有效平台');
   const last = (await api('maitian/publish/job')).job;
+  const manual = s => s.id==='xhs' && s.status==='待你发布' && !s.receipt;
   const report = state => ({
     id: state.id, name: state.name, status: state.status, progress: state.progress,
+    ...(manual(state)?{manualPublish:true,message:'小红书需本人在原编辑页点发布，发过后只核验。'}:{}),
     tabId: state.tabId, stage: state.stage, sent: state.sent, completedCovers: state.completedCovers,
     receipt:state.receipt, lastCheckFailed:state.lastCheckFailed, attention: state.attention, logs: state.logs.slice(-2),
   });
@@ -116,7 +119,7 @@ export async function handoff(args, legacy = false) {
   if (verify && !source) {
     if (!last || last.running) throw Error('当前没有可以单独核验的已结束任务');
     bundleDir=last.bundleDir;
-    platforms=last.states.filter(s=>s.receipt).map(s=>s.id);
+    platforms=last.states.filter(s=>s.receipt||manual(s)).map(s=>s.id);
     if (!platforms.length) throw Error('上次任务没有提交记录，未启动投稿');
   }
   if (!video && !verify && platforms?.includes('gzh') && (article||publish||saveDraft)) {
@@ -155,7 +158,7 @@ export async function handoff(args, legacy = false) {
       // A named bundle can be an X-only or single-platform handoff.
       // Recheck only the sites with past receipts for that bundle.
       const {receipts}=await api('maitian/publish/receipts',{bundleDir});
-      const attached=last?.bundleDir===bundleDir ? last.states.filter(s=>s.receipt) : [];
+      const attached=last?.bundleDir===bundleDir ? last.states.filter(s=>s.receipt||manual(s)) : [];
       platforms=[...new Set([...receipts,...attached].map(s=>s.id))].filter(id=>[...defaults,'x','gzh'].includes(id));
       if (!platforms.length) throw Error('本工程包暂无提交记录，未打开投稿页');
     }
@@ -185,9 +188,11 @@ export async function handoff(args, legacy = false) {
   }
   const selected = platforms?.map(id => ({ xiaohongshu: 'xhs', twitter: 'x', yt: 'youtube', wechat: 'gzh', mp: 'gzh' }[id] || id));
   const targets=job.states.filter(s=>!selected||selected.includes(s.id));
-  const unresolved=targets.filter(s=>saveDraft ? s.status!=='草稿已核对' : direct ? s.lastCheckFailed || !['审核中','已发布'].includes(s.status) : !['待你检查','需补充','审核中','已发布'].includes(s.status)).map(s=>s.id);
+  const manualPublish=targets.filter(manual).map(s=>s.id);
+  const unresolved=targets.filter(s=>manual(s) ? verify || !!s.lastCheckFailed : saveDraft ? s.status!=='草稿已核对' : direct ? s.lastCheckFailed || !['审核中','已发布'].includes(s.status) : !['待你检查','需补充','审核中','已发布'].includes(s.status)).map(s=>s.id);
   const receipts=targets.filter(s=>s.receipt).map(s=>({id:s.id,...s.receipt}));
-  send({ type:'done',jobId,unresolved,network:job.network,receipts,
+  send({ type:'done',jobId,unresolved,network:job.network,receipts,manualPublish,
+    ...(manualPublish.length ? {message:verify?'尚未核实小红书作品，请稍后只核验。':'小红书已填好，请本人在原页点发布。其他平台按各自回执确认。'}:{}),
     draftVerified:saveDraft && targets.length===1 && targets[0].status==='草稿已核对',published:direct && !saveDraft && targets.length>0 && targets.every(s=>s.status==='已发布' && !s.lastCheckFailed),error:job.error });
   if (unresolved.length || job.error) process.exitCode = 2;
 }

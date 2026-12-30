@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { evaluate, send, sleep, guardEditor, detach, waitFor } from '../../extensions/maitian-publisher/lib/cdp.js';
 import { acceptsPage } from './maitianOrigins.mjs';
 import { inspectManager, channelShare } from './maitianManager.mjs';
-import { setDeclaration, submissionNotice, submitOnce } from './maitianSubmit.mjs';
+import { checkManualEditor, setDeclaration, submissionNotice, submitOnce } from './maitianSubmit.mjs';
 
 const pending = new Map();
 export function handleReply(msg) { pending.get(msg.requestId)?.(msg); }
@@ -85,13 +85,27 @@ export async function verifyRelease(tr,ad,p,openTab,afterSubmit=false) {
     tr.update({receipt:r.receipt,status:r.label});
     return;
   }
+  if (st.id==='xhs' && !st.receipt) {
+    tr.note(why+'，如已手动发布请稍后只核验。未重传、未提交');
+    tr.update({status:'待你发布',lastCheckFailed:true,attention:[...st.attention,why]});
+    return;
+  }
   tr.note(why+'，只会继续核验，不会再次投稿');
   const r=await ask(st.id,'record',{status:'uncertain'});
   tr.update({receipt:r.receipt,status:r.label,lastCheckFailed:true,attention:[...st.attention,why]});
 }
 
+export async function prepareManualPost(tr,ctx,ad) {
+  tr.update({stage:'review',status:'核对小红书填表'});
+  await setDeclaration(tr,ctx);
+  await checkManualEditor(tr,ctx,ad);
+  tr.log('小红书已上传并核对，编辑页已保留。最后请本人点发布');
+  tr.update({stage:'review',status:'待你发布',progress:''});
+}
+
 export async function publish(tr,ctx,ad,openTab) {
   const st = tr.state;
+  if (st.id==='xhs'||ad.id==='xhs') throw Error('小红书只能由本人手动发布');
   tr.update({stage:'review',status:'核对发布设置'});
   await setDeclaration(tr,ctx);
   // A matching existing work could have appeared during a long upload.
@@ -106,7 +120,7 @@ export async function publish(tr,ctx,ad,openTab) {
       tr.update({receipt:r.receipt,status:'正在提交'});
     });
     tr.log('已执行一次提交，正在取得平台回执');
-    if (await submissionNotice(st.tabId,st.id)) {
+    if (await submissionNotice(st.tabId)) {
       const r=await ask(st.id,'record',{status:'submitted'});
       tr.update({receipt:r.receipt,status:'核对管理页'});
     }

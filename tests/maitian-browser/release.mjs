@@ -146,7 +146,10 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   await p.goto(base+'/#maitian');
   await p.getByLabel('工程包或内容项目').selectOption('b:'+bundleDir);
   await p.getByRole('button',{name:'视频四站',exact:true}).click();
-  const uiPost=p.getByRole('button',{name:'直接发布 · 4 站',exact:true});
+  const uiPost=p.getByRole('button',{name:'发布 3 站 · 小红书仅填表',exact:true});
+  await uiPost.waitFor();
+  const headline=await p.getByText(/^公开发布到 /).innerText();
+  assert.deepEqual(headline.slice('公开发布到 '.length).split('、').sort(),['抖音','视频号','B站'].sort());
   await uiPost.click();
   for(let n=0;n<80&&(await job())?.jobId===stopped.jobId;n++)await delay(100);
   const started=await job();
@@ -157,14 +160,41 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   const summarize=j=>j.states.map(s=>[s.id,s.status,s.logs.at(-1)?.msg]);
   const first=await finished();
   console.log('direct',summarize(first),clicks,'errors',errors);
-  assert.equal(first.states.filter(s=>s.status==='审核中').length,2);
+  const manual=first.states.find(s=>s.id==='xhs');
+  assert.equal(manual.status,'待你发布',JSON.stringify(summarize(first)));
+  assert(manual.uploaded && manual.formDone && manual.tabId && !manual.receipt);
+  assert.deepEqual(manual.completedCovers,['3x4']);
+  // Earlier fill-only tests deliberately leave other notes open at the same URL.
+  let noteEditor;
+  for (const page of editor.pages()) {
+    if (!page.url().startsWith('https://creator.xiaohongshu.com/publish/')) continue;
+    const session=await editor.newCDPSession(page);
+    try {
+      const {targetInfo}=await session.send('Target.getTargetInfo');
+      if (targetInfo.targetId===manual.tabId) {noteEditor=page;break;}
+    } finally {await session.detach();}
+  }
+  assert(noteEditor,'missing the original editor for this exact XHS job');
+  const checkNote=async()=>{
+    const stats=await noteEditor.evaluate(()=>window.stats);
+    assert.equal(stats.picked,1);
+    assert.equal(stats.ai,true);
+    assert.equal(stats.covers.length,1);
+    assert.equal(stats.sent+stats.stale+(stats.release||0),0);
+    assert.equal(clicks.some(([id])=>id==='xhs'),false);
+    assert(!fs.readdirSync(path.join(data,'maitian-releases')).some(f=>f.startsWith('xhs-')));
+  };
+  await checkNote();
+  assert.equal(first.states.filter(s=>s.status==='审核中').length,1);
   assert.equal(first.states.filter(s=>s.status==='已发布').length,2);
-  assert(first.states.every(s=>s.receipt?.url&&s.receipt.ai));
-  assert.deepEqual(clicks.map(r=>r[0]).sort(),videoSites.slice().sort());
-  assert.deepEqual(clicks.map(r=>r[2].length).sort(),[1,1,2,2]);
+  assert(first.states.filter(s=>s.id!=='xhs').every(s=>s.receipt?.url&&s.receipt.ai));
+  assert.deepEqual(clicks.map(r=>r[0]).sort(),videoSites.filter(id=>id!=='xhs').sort());
+  assert.deepEqual(clicks.map(r=>r[2].length).sort(),[1,2,2]);
   assert.deepEqual(errors,[]);
   await p.getByRole('button',{name:'只核验回执'}).waitFor({timeout:4000});
-  assert.equal(await p.getByRole('link',{name:'作品链接'}).count(),4);
+  await p.getByRole('button',{name:'我已手动发布，核验小红书'}).waitFor({timeout:4000});
+  await p.getByRole('button',{name:'打开小红书原页'}).waitFor();
+  assert.equal(await p.getByRole('link',{name:'作品链接'}).count(),3);
   await shot(p,'release');
   await p.setViewportSize({width:390,height:850});
   assert(await p.evaluate(()=>document.body.scrollWidth<=window.innerWidth));
@@ -172,11 +202,25 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   await p.close();
   await restart();
   const restored=await job();
-  assert(restored.states.every(s=>s.receipt?.url));
+  assert.equal(restored.states.find(s=>s.id==='xhs').status,'待你发布');
+  assert(restored.states.filter(s=>s.id!=='xhs').every(s=>s.receipt?.url));
+  const repeated=(await cli('scripts/maitian.mjs',bundleDir,'--publish')).at(-1);
+  assert.deepEqual(repeated.manualPublish,['xhs']);
+  assert.deepEqual(repeated.unresolved,[]);assert(!repeated.published);
+  assert.equal(repeated.receipts.length,3);assert.equal(opened.length,4);
+  assert.equal((await release(bundleDir,['xhs'],'verify')).code,200);
+  const notYet=(await finished()).states[0];
+  assert(notYet.lastCheckFailed&&!notYet.receipt&&notYet.tabId===manual.tabId);
+  await checkNote();
+  // Simulate the user posting outside the automation. The worker only
+  // gets a management card, and never receives permission to click.
+  posted.set('xhs',{title:'雨后青山一路漫步',body:'走过一条山间小路'});
   reviewing=false;
-  const recheck=await cli('scripts/maitian.mjs','--verify');
+  console.log('XHS handoff: uploaded once, cover, AI, zero clicks, no reservation, restart and read-only miss verified');
+  const recheck=await cli('scripts/maitian.mjs',bundleDir,'--verify');
   assert.equal(recheck.at(-1).published,true);
   assert.equal(recheck.at(-1).receipts.length,4);
+  assert.equal(recheck.at(-1).receipts.find(s=>s.id==='xhs').ai,true);
   const oldCheck=recheck.at(-1).receipts.find(s=>s.id==='xhs').checkedAt;
   abroad=true;
   assert.equal((await release(bundleDir,['xhs'],'verify')).code,200);
@@ -200,7 +244,7 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   fs.writeFileSync(file,JSON.stringify(b));
   const again=await cli('scripts/maitian.mjs',other,'--publish','--ai');
   assert.equal(again.at(-1).receipts.length,4);
-  assert.equal(clicks.length,4);
+  assert.equal(clicks.length,3);
   assert.equal(opened.length,4);
   console.log('release checks · receipt links, UI, restarts, approval updates and renamed video deduplication pass');
   const make=async(title,ids)=>{
@@ -219,7 +263,7 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   assert.deepEqual(xRecheck[0].platforms,['x']);
   assert.equal(xRecheck.at(-1).published,true);
   assert(!xRecheck.at(-1).network);
-  assert.equal(clicks.length,5);
+  assert.equal(clicks.length,4);
   abroad=false;
   assert.deepEqual(errors,[]);
   console.log('release checks · X is separate and requires its own profile link and exact post text');
@@ -242,15 +286,15 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
     assert.equal((await release(d,['xhs'])).code,200);
     const j=await finished();
     console.log('blocked',bad,summarize(j));
-    assert.equal(j.states[0].status,'需核对');
-    assert.equal(clicks.length,5);assert(!j.states[0].receipt);
+    assert.equal(j.states[0].status,bad.duplicate?'待你发布':'需核对');
+    assert.equal(clicks.length,4);assert(!j.states[0].receipt);
   }
   // Different cut but an identical title in management requires review.
   mode={};const collision=variant();
   posted.set('xhs',{title:'这次走到山边'+number,body:'无关作品'});
   assert.equal((await release(collision,['xhs'])).code,200);
   const sameTitle=await finished();assert.equal(sameTitle.states[0].status,'需核对');assert(!sameTitle.states[0].sent);
-  posted.clear();assert.equal(clicks.length,5);
+  posted.clear();assert.equal(clicks.length,4);
   const prepared=variant();
   await post('publish/autofill',{bundleDir:prepared,platforms:['xhs']});
   const ready=await finished();
@@ -258,17 +302,17 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   const openCount=opened.length;
   assert.equal((await release(prepared,['xhs'])).code,200);
   const reused=await finished();
-  assert.equal(reused.states[0].status,'已发布',JSON.stringify(summarize(reused)));
+  assert.equal(reused.states[0].status,'待你发布',JSON.stringify(summarize(reused)));
   assert.equal(reused.states[0].tabId,ready.states[0].tabId);
-  assert.equal(opened.length,openCount);assert.equal(clicks.length,6);
-  console.log('release checks · duplicate buttons, timer, changed cut/text, title collision and fill-to-publish reuse pass');
+  assert.equal(opened.length,openCount);assert.equal(clicks.length,4);
+  console.log('release checks · XHS manual only even with multiple buttons, timer, edited cut/text, title collision or previous fill');
   // Stop after the click, before the manager catches up. Across restart,
   // the existing receipt makes even --publish a read-only operation.
   posted.clear();mode={};delayed=true;
   const late=variant();
-  const launched=await release(late,['xhs']);assert.equal(launched.code,200);
-  for (let i=0; i<260 && clicks.length<7; i++) {if(!(await job()).running)break; await delay(100);}
-  assert.equal(clicks.length,7,JSON.stringify(summarize(await job())));
+  const launched=await release(late,['douyin']);assert.equal(launched.code,200);
+  for (let i=0; i<260 && clicks.length<5; i++) {if(!(await job()).running)break; await delay(100);}
+  assert.equal(clicks.length,5,JSON.stringify(summarize(await job())));
   const once=await post('publish/stop',{jobId:launched.body.job.jobId});
   assert(once.body.stopped);
   const stoppedAfter=await finished();
@@ -276,10 +320,11 @@ export async function exerciseRelease({editor,data,copy,incoming,post,job,finish
   const beforeRestart=opened.length;
   await restart();
   delayed=false;
-  assert.equal((await release(late,['xhs'])).code,200);
+  assert.equal((await release(late,['douyin'])).code,200);
   const result=await finished();
   assert.equal(result.states[0].status,'已发布',JSON.stringify(summarize(result)));
-  assert.equal(opened.length,beforeRestart);assert.equal(clicks.length,7);
+  assert(!clicks.some(([id])=>id==='xhs'));
+  assert.equal(opened.length,beforeRestart);assert.equal(clicks.length,5);
   assert.deepEqual(errors,[]);
   console.log('release checks · interrupted after click, restart and another publish request caused no second upload or click');
 }

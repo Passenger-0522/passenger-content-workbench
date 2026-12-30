@@ -90,7 +90,17 @@ function save(row: ReleaseRow, fresh: boolean) {
   } catch { invalid(); }
 }
 export function reserveReceipt(meta: Pick<ReleaseRow,'id'|'identity'|'draft'|'job'|'bundle'|'ai'>) {
+  if (meta.id==='xhs') throw new PrivacyError('小红书只能由本人手动发布。',403);
   return save({ ...meta, status:'reserved', at:new Date().toISOString() }, true);
+}
+// The only new XHS receipt comes from a later read of the creator's
+// work list, after the human has submitted. No pre-click reservation.
+export function recordManualResult(meta:Pick<ReleaseRow,'identity'|'draft'|'job'|'bundle'|'ai'>,
+  outcome:Pick<PublicationReceipt,'status'|'url'>) {
+  const {status,url}=outcome;
+  if (!['review','published','rejected'].includes(status) || !validWorkUrl('xhs',url)) invalid();
+  const now=new Date().toISOString();
+  return save({...meta,id:'xhs',status,url,at:now,checkedAt:now,evidence:'manager'},true);
 }
 export function importReceipt(row: ReleaseRow) {
   if (!row.url || !row.checkedAt || !['review','published'].includes(row.status)) invalid();

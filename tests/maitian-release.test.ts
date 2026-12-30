@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { getDataDir } from '../server/db';
 import { blockedSites, proxyFlows, routeVerdict } from '../server/services/maitianNetwork';
 import { controllerId, leaseManager } from '../server/services/maitianSplit.mjs';
-import { readReceipt, recordOutcome, reserveReceipt, draftKey, validWorkUrl } from '../server/services/maitianReceipts';
+import { readReceipt, recordOutcome, recordManualResult, reserveReceipt, draftKey, validWorkUrl } from '../server/services/maitianReceipts';
 import { identifyVideo } from '../server/services/maitianVideo';
 import { clipCopy, prepareClip } from '../server/services/maitianClip';
 import { startMaitianAutoFill } from '../server/services/maitianAutoFill';
@@ -80,9 +80,22 @@ describe('临时规则分流',()=>{
   });
 });
 describe('可恢复的提交记录',()=>{
-  const id='xhs' as const, identity='e'.repeat(64), draft=draftKey({title:'短片',body:'正文'});
+  const id='douyin' as const, identity='e'.repeat(64), draft=draftKey({title:'短片',body:'正文'});
   const meta={id,identity,draft,job:'job',bundle:'clip',ai:true};
-  const url='https://www.xiaohongshu.com/explore/012345678901234567891234';
+  const url='https://www.douyin.com/video/0123456789012345678';
+  it('小红书拒绝任何自动提交占位，必须由管理页的真实作品链接核验',()=>{
+    const input={...meta,id:'xhs' as const};
+    expect(()=>reserveReceipt(input)).toThrow(/手动发布/);
+    expect(readReceipt('xhs',identity)).toBeUndefined();
+    expect(()=>recordManualResult(input,{status:'submitted'})).toThrow();
+    expect(()=>recordManualResult(input,{status:'published',url})).toThrow();
+    expect(()=>recordManualResult(input,{status:'review'})).toThrow();
+    const link='https://www.xiaohongshu.com/explore/012345678901234567891234';
+    const row=recordManualResult(input,{status:'published',url:link});
+    expect(row.evidence).toBe('manager');
+    expect(readReceipt('xhs',identity)?.url).toBe(link);
+    expect(()=>reserveReceipt(input)).toThrow(/手动发布/);
+  });
   it('先落盘，重复提交互斥，失败与空列表不能冒充发布成功',()=>{
     expect(readReceipt(id,identity)).toBeUndefined();
     reserveReceipt(meta);
@@ -108,7 +121,7 @@ describe('可恢复的提交记录',()=>{
   it('不接受登录地址、重定向、查询参数或其他平台的链接',()=>{
     for(const unsafe of [url+'?token=abc','https://creator.xiaohongshu.com/login',url.replace('.com','.com.evil'),'javascript:alert(1)'])
       expect(validWorkUrl(id,unsafe)).toBe(false);
-    expect(validWorkUrl('douyin',url)).toBe(false);
+    expect(validWorkUrl('xhs',url)).toBe(false);
     expect(validWorkUrl('channels','https://weixin.qq.com/sph/Example9')).toBe(true);
   });
 });

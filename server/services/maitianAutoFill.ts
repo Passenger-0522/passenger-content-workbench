@@ -15,7 +15,7 @@ import { wechatPortal } from './maitianWeChatPortal.js';
 import { isIllustrated } from '../../src/maitianArticle.js';
 import { syncOnUse } from './maitianRepo.js';
 import { DomesticRoute } from './maitianNetwork.js';
-import { draftKey, preferredOwner, hasReleaseHistory, publicReceipt, readReceipt, recordOutcome, reserveReceipt } from './maitianReceipts.js';
+import { draftKey, preferredOwner, hasReleaseHistory, publicReceipt, readReceipt, recordOutcome, recordManualResult, reserveReceipt } from './maitianReceipts.js';
 import { prepareIdentity, prepareSnapshot, removeSnapshot } from './maitianPrepare.js';
 import { defaultVideoChannels, directChannels, hasReceipt, receiptLabels, type MaitianAction, type ArticleMode, channels, domestic, finished, names, retryable, type AutoFillJobSnapshot, type AutoFillPlatformState, type Channel } from '../../src/maitian.js';
 import { acceptsPage } from './maitianOrigins.mjs';
@@ -26,6 +26,7 @@ type Job = AutoFillJobSnapshot;
 type State = AutoFillPlatformState;
 type Run = {
   job: Job; signal: AbortController; targets: Target[]; snapshots: string[]; child?: ChildProcess; route?:DomesticRoute; closing?:Promise<void>;
+  manualCheck?:boolean;
   drafts: Map<Channel,string>; authorized: Set<Channel>; ready:Map<Channel,number>;
 };
 let active: Run | undefined;
@@ -103,6 +104,11 @@ function finalize(run:Run,msg?:string) {
   if (!run.closing) run.closing = (async()=>{
     try { await run.route?.finish(); }
     catch { run.job.error = '未能确认分流恢复，请检查 Clash 模式。'; }
+    const manual=run.job.states.find(s=>s.id==='xhs'&&s.status==='待你发布'&&s.tabId);
+    if (manual && run.job.action==='publish' && isCurrent(run)) {
+      // Leave the original editor in view. Never create or navigate a tab here.
+      await focusMaitianAutoFillTab(manual.tabId,run.job.cdpPort).catch(()=>false);
+    }
     finishJob(run,msg);
   })();
   return run.closing;
@@ -188,10 +194,15 @@ async function releaseMessage(run: Run, child: ChildProcess, msg: any) {
   const draft=run.drafts.get(msg.id);
   if (msg.id==='gzh' || !target?.direct || !s?.identity || !draft || !isCurrent(run) || child !== run.child) return reply({ok:false});
   const id=s.id, identity=s.identity;
+  // Old clients can request a four-site publish. Only an explicit,
+  // read-only follow-up can report a new manual XHS result.
+  if (id==='xhs' && (msg.op!=='record' || !target.reconcile)) return reply({ok:false});
   try {
     if (msg.op==='record') {
       if (!run.authorized.has(id) && !target.reconcile) return reply({ok:false});
-      const row = recordOutcome(id,identity,draft,msg.outcome);
+      const row = id==='xhs' && run.manualCheck && job.action==='verify'
+        ? recordManualResult({identity,draft,job:job.jobId,bundle:path.basename(job.bundleDir),ai:s.ai},msg.outcome)
+        : recordOutcome(id,identity,draft,msg.outcome);
       s.receipt=publicReceipt(row);
       s.lastCheckFailed=msg.outcome.status==='uncertain';
       persist();
@@ -270,9 +281,28 @@ async function reconcileTargets(run:Run, group:Target[]) {
         t.reconcile=true;
         s.tabId=null;
         note(s,'准备核验','只核对作品管理页，不上传或提交。','info');
-      } else if (job.action==='verify') {
-        note(s,'需核对','没有这条成片的提交记录，未打开投稿页。');
-        continue;
+      } else {
+        const handoff=t.id==='xhs' && history.find(j=>j!==job && j.cdpPort===job.cdpPort &&
+          j.states.some(v=>v.id==='xhs' && v.identity===s.identity && v.status==='待你发布' && !v.receipt));
+        if (handoff) {
+          const ready=handoff.states.find(v=>v.id==='xhs')!;
+          if (ready.fingerprint!==t.fingerprint || handoff.bundleDir!==job.bundleDir) {
+            note(s,'需核对','同一成片已留在小红书编辑页，版本有变化，未重复上传。');
+            continue;
+          }
+          Object.assign(s,{tabId:ready.tabId,ai:ready.ai,formDone:true,sent:true,uploaded:true,completedCovers:ready.completedCovers,stage:'review'});
+          if(job.action!=='verify'){
+            note(s,'待你发布','已保留小红书原页。请本人手动发布，发过后只核验。','info');
+            continue;
+          }
+          run.manualCheck=true;
+          t.reconcile=true;
+          s.stage='verify';
+          note(s,'准备核验','只核对小红书笔记管理页，不操作编辑器。','info');
+        } else if (job.action==='verify') {
+          note(s,'需核对','没有这条成片的提交记录，未打开投稿页。');
+          continue;
+        }
       }
       remaining.push(t);
     } catch { note(s,'需核对','本地回执异常，已阻止重复提交。'); }
@@ -375,6 +405,7 @@ async function execute(run: Run, checkNetwork: boolean) {
     const worker = run.child || startWorker(run);
     worker.send({ type: 'batch', dir, states: targets.map(target => ({
       id: target.id, direct: !!target.direct, reconcile: !!target.reconcile,
+      manualCheck: target.id==='xhs' && run.manualCheck===true,
       receipt: state(target).receipt, duration:target.duration, owner: target.direct && !target.reconcile ? preferredOwner(target.id) : undefined, ai:state(target).ai,
       tabId: state(target).tabId, sent: state(target).sent,
       uploaded: state(target).uploaded, formDone: state(target).formDone,

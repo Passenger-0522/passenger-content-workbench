@@ -15,7 +15,7 @@ import channels from '../../extensions/maitian-publisher/lib/platforms/channels.
 import youtube from '../../extensions/maitian-publisher/lib/platforms/youtube.js';
 import x from '../../extensions/maitian-publisher/lib/platforms/x.js';
 import gzh from '../../extensions/maitian-publisher/lib/platforms/gzh.js';
-import { handleReply, beforeUpload, publish, verifyRelease } from './maitianPublish.mjs';
+import { handleReply, beforeUpload, prepareManualPost, publish, verifyRelease } from './maitianPublish.mjs';
 import { acceptsPage } from './maitianOrigins.mjs';
 
 const PORT = Number(process.env.CDP_PORT || 9333);
@@ -274,7 +274,7 @@ async function runPlatform(dir, b, seed) {
   const ad = adapters[id], p = b.platforms[id], tr = trackerFor(seed), st = tr.state;
   try {
     if (seed.reconcile) {
-      if (!seed.receipt) throw fault('需核对','缺少待核验回执');
+      if (!seed.receipt && !(id==='xhs' && seed.manualCheck)) throw fault('需核对','缺少待核验回执');
       await verifyRelease(tr,ad,p,openTab);
       return;
     }
@@ -360,6 +360,11 @@ async function runPlatform(dir, b, seed) {
       if (!signal?.done) throw fault('需核对', '平台上传状态有变化，请检查原页');
     }
     await verifyFields(tabId, ad, p);
+    if (seed.direct && id==='xhs') {
+      try { await prepareManualPost(tr,ctx,ad); }
+      catch (err) { throw fault('需核对',err.message || '请检查小红书原页，未发布'); }
+      return;
+    }
     if (seed.direct) {
       await publish(tr,ctx,ad,openTab);
       return;

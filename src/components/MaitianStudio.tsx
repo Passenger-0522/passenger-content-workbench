@@ -300,6 +300,9 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
   const wxSelected=selectedPlatforms.includes('gzh');
   const directTargets=selectedPlatforms.filter(id=>defaultVideoChannels.includes(id)||
     (id==='x'&&(includeX||selectedPlatforms.length===1))||(id==='gzh'&&includeArticle&&illustrated));
+  const waitForXhs=directTargets.includes('xhs');
+  const autoTargets=directTargets.filter(id=>id!=='xhs');
+  const autoCount=autoTargets.length;
   const hasVideoTarget=selectedPlatforms.some(id=>id!=='gzh');
   useEffect(()=>setIncludeArticle(false),[choice,activeBundle?.updatedAt,wxSelected]);
   const previewVersion = useRef('');
@@ -676,7 +679,7 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
                   const detail = !enabled ? (!hasVideo && videoRequired(id) ? '需关联成片' : '暂无此版本')
                     : id==='gzh' && illustrated ? '文章 · '+manuscript.figures.length+' 张配图' : draft?.derivedFrom ? `沿用${names[draft.derivedFrom]}文案`
                     : id === 'gzh' ? '文章 · 图文封面' : id === 'x' ? hasVideo ? '视频帖' : '文字帖'
-                    : ({ channels: '个人页 + 分享卡片', xhs: '竖版 3:4', douyin: '横竖双封面', bilibili: '横版 4:3', youtube: '宽屏 16:9' })[id];
+                    : ({ channels: '个人页 + 分享卡片', xhs: '3:4 · 手动发布', douyin: '横竖双封面', bilibili: '横版 4:3', youtube: '宽屏 16:9' })[id];
                   const video = id === 'gzh' ? null : draft?.video || activeBundle?.publishJson?.video;
                   return (
                     <label key={id} className={`flex items-start gap-1.5 sm:gap-2 px-1.5 sm:px-3 py-2.5 rounded-lg border transition-colors min-w-0 ${checked ? 'border-accent/50 bg-accent-soft' : 'bg-surface border-subtle'} ${enabled ? 'cursor-pointer hover:border-accent' : 'opacity-60 cursor-default'}`}>
@@ -751,22 +754,25 @@ export const MaitianStudio: React.FC<MaitianStudioProps> = ({ projects, initialP
             </section>}
             {hasVideo && hasVideoTarget && <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-3 flex items-center gap-3 justify-between flex-wrap" aria-label="视频直发">
               <div className="space-y-1.5 min-w-0">
-                <div className="text-[13px] font-semibold">{directTargets.length ? '公开发布到 '+directTargets.map(id=>names[id]).join('、') : '当前选择仅支持填表'}</div>
+                <div className="text-[13px] font-semibold">{autoCount ? '公开发布到 '+autoTargets.map(id=>names[id]).join('、') : waitForXhs ? '小红书 · 上传并填表' : '当前选择仅支持填表'}</div>
                 <div className="flex items-center flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
                   {directTargets.some(domestic) && <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input type="checkbox" checked={!!activeBundle?.publishJson?.aiGenerated||aiVideo}
                       disabled={busy||!!activeBundle?.publishJson?.aiGenerated} onChange={e=>setAiVideo(e.target.checked)}/>含 AI 生成内容</label>}
                   {selectedPlatforms.includes('x') && selectedPlatforms.length>1 && <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input type="checkbox" disabled={busy} checked={includeX} onChange={e=>setIncludeX(e.target.checked)}/>同时发布到 X</label>}
+                  {waitForXhs && <span className="text-accent">小红书自动上传填表，最后由你点发布</span>}
                   {selectedPlatforms.includes('youtube') && <span>YouTube 仅填表</span>}
                   {wxSelected && !includeArticle && <span>本次视频直发不含公众号</span>}
                 </div>
                 <p className="text-[11px] text-muted">{activeBundle?.schedule||(!sourceBundle&&cfg.schedule) ? '定时稿保留原计划，请使用填表模式' :
-                  directTargets.some(domestic) ? '自动检查国内分流，核对封面和声明，提交后查回执' : '复用专用浏览器，提交后核对作品链接'}</p>
+                  waitForXhs && !autoCount ? '填好后保留编辑页，不会自动提交' : directTargets.some(domestic) ? '自动检查国内分流，核对封面和声明，提交后查回执' : '复用专用浏览器，提交后核对作品链接'}</p>
               </div>
               <button type="button" className="btn-primary px-5 py-2.5 text-sm w-full sm:w-auto"
                 disabled={busy || !!filter || pollFailed || !directTargets.length || blockedExport===exportKey || !!activeBundle?.schedule || (!sourceBundle && !!cfg.schedule)}
-                onClick={()=>handleStartAutoFill(undefined,directTargets,false,false,'publish')}><Send size={15}/>直接发布{directTargets.length?' · '+directTargets.length+' 站':''}</button>
+                onClick={()=>handleStartAutoFill(undefined,directTargets,false,false,'publish')}><Send size={15}/>{waitForXhs
+                  ? (autoCount?'发布 '+autoCount+' 站 · 小红书仅填表':'填好小红书，等我发布')
+                  : '直接发布'+(autoCount?' · '+autoCount+' 站':'')}</button>
             </div>}
             {blockedExport === exportKey && <p className="text-xs text-warning">原稿已拦截。确认后只生成经过复查的匿名副本，不会开始上传。</p>}
             {lastOpenRes && <p className="text-xs text-secondary">已打开 {lastOpenRes.openedPlatforms.map(o => o.name).join('、') || '0 个页面'}，未自动填写。</p>}

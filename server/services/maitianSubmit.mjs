@@ -99,6 +99,7 @@ function checkEditor(expectedPath,id,p,readback,upload,seconds,ai,declared,file,
     const cover = root.querySelector('.cover .default');
     if (!visible(cover) || Math.abs(cover.offsetWidth/cover.offsetHeight-.75)>.025 ||
       !(cover.querySelector('img,canvas') || getComputedStyle(cover).backgroundImage !== 'none')) return bad('小红书竖封面未就绪');
+    return { manual:true };
   } else if (id === 'douyin') {
     if (!checked('公开') || !checked('立即发布')) return bad('未确认抖音公开和立即发布');
     if (!ratio('[class*=coverControl-] img',4/3) || !ratio('[class*=coverControl-] img',3/4)) return bad('抖音的横竖封面尚未同时生效');
@@ -118,10 +119,10 @@ function checkEditor(expectedPath,id,p,readback,upload,seconds,ai,declared,file,
     if (!root.querySelector('[data-testid=attachments] video,[data-testid=videoComponent],[data-testid=videoPlayer]') ||
         root.querySelector('[data-testid=scheduledConfirmationPrimaryAction]')) return bad('X 视频或定时状态异常');
   }
-  const sel = {xhs:'xhs-publish-btn', douyin:'[class*=content-confirm-container] button',
+  const sel = {douyin:'[class*=content-confirm-container] button',
     channels:'.form-btns button.weui-desktop-btn_primary',bilibili:'.submit-container .submit-button-anchor .submit-add',
     x:'[role=dialog] [data-testid=tweetButton]'}[id];
-  const labels = {xhs:['','发布'],douyin:['发布'],channels:['发表'],bilibili:['立即投稿'],x:['Post','发帖','发布']};
+  const labels = {douyin:['发布'],channels:['发表'],bilibili:['立即投稿'],x:['Post','发帖','发布']};
   const options = all(sel).filter(e=>visible(e) && !e.disabled && !e.closest('[disabled],[aria-disabled=true],.disabled,.semi-button-disabled') &&
     !/disabled|loading/i.test(e.className) && labels[id].includes(norm(e.innerText)));
   if (options.length !== 1) return bad('没有唯一且可用的发布按钮');
@@ -130,73 +131,37 @@ function checkEditor(expectedPath,id,p,readback,upload,seconds,ai,declared,file,
   const r = e.getBoundingClientRect();
   const x=r.left+r.width/2, y=r.top+r.height/2;
   const hit = root.elementFromPoint(x,y);
-  if (id !== 'xhs' && (!hit || (hit!==e && !e.contains(hit)))) return bad('发布按钮被遮挡');
+  if (!hit || (hit!==e && !e.contains(hit))) return bad('发布按钮被遮挡');
   return {x,y,left:r.left,top:r.top,right:r.right,bottom:r.bottom};
 }
 
-// XHS renders a separate draft action and a publish action in a closed
-// shadow tree. Resolve the real labelled control; never guess a pixel offset.
-async function xhsButton(T, box) {
-  const {root} = await send(T,'DOM.getDocument',{depth:0});
-  const {nodeIds} = await send(T,'DOM.querySelectorAll',{nodeId:root.nodeId, selector:'xhs-publish-btn'});
-  const matches = [];
-  for (const nodeId of nodeIds) {
-    const {node} = await send(T,'DOM.describeNode',{ nodeId, depth:-1, pierce:true });
-    const children = n=>[...(n.children||[]),...(n.shadowRoots||[])];
-    const text = n => n.nodeType===3 ? n.nodeValue.trim() : children(n).map(text).join('');
-    const walk = (n,disabled=false) => {
-      const a = {};
-      for(let i=0;i<(n.attributes||[]).length;i+=2) a[n.attributes[i]]=n.attributes[i+1];
-      const blocked = disabled || 'disabled' in a || a['aria-disabled']==='true' || /disabled|loading/.test(a.class||'');
-      if (blocked) return;
-      if ((n.localName === 'button' || a.role==='button' || /(?:^|[-_ ])(?:publish|submit|primary|btn)(?:[-_ ]|$)/.test(a.class||'')) &&
-          (text(n).replace(/\s/g,'') === '发布' || (!text(n) && a['aria-label'] === '发布'))) {
-        matches.push(n.backendNodeId);
-        return;
-      }
-      children(n).forEach(k=>walk(k,blocked));
-    };
-    walk(node);
-  }
-  const visible = [];
-  for (const backendNodeId of matches) {
-    const q = (await send(T,'DOM.getBoxModel',{ backendNodeId }).catch(()=>null))?.model?.border;
-    if (!q) continue;
-    const x=(q[0]+q[4])/2, y=(q[1]+q[5])/2;
-    if (x>box.left && x<box.right && y>box.top && y<box.bottom &&
-        await evaluate(T,`document.elementFromPoint(${x},${y})?.closest('xhs-publish-btn')!=null`)) visible.push({x,y,backendNodeId});
-  }
-  if (!visible.length) {
-    // Some versions expose a button only in the accessibility tree.
-    const {nodes}=await send(T,'Accessibility.getFullAXTree');
-    for (const n of nodes.filter(n=>!n.ignored && n.backendDOMNodeId && n.role?.value==='button' &&
-        n.name?.value?.trim()==='发布' && !n.properties?.some(p=>p.name==='disabled' && p.value?.value))) {
-      const backendNodeId=n.backendDOMNodeId;
-      const q=(await send(T,'DOM.getBoxModel',{backendNodeId}).catch(()=>null))?.model?.border;
-      if (!q) continue;
-      const x=(q[0]+q[4])/2, y=(q[1]+q[5])/2;
-      if (x>box.left && x<box.right && y>box.top && y<box.bottom &&
-          await evaluate(T,`document.elementFromPoint(${x},${y})?.closest('xhs-publish-btn')!=null`)) visible.push({x,y,backendNodeId});
-    }
-  }
-  if (visible.length!==1) throw Error('无法区分小红书暂存与发布按钮');
-  return visible[0];
-}
-
-export async function submitOnce(tr, ctx, ad, reserve) {
+// The XHS branch reads the editor and returns before any submit selector.
+async function readEditor(tr, ctx, ad, scroll) {
   const {id,tabId:T,ai,owner} = tr.state;
   if (!editorPaths[id] || ctx.schedule || !ctx.video || !ctx.durationSec) throw Error('仅支持已核对的非定时视频');
   if ((ctx.p.covers||[]).some(k=>!ctx._doneCovers.has(k))) throw Error('并非所有封面都已回读');
   const declaration = labels[id] ? code(declarationControl,id,labels[id],'read') : "''";
-  const point = async scroll => {
-    const url = await evaluate(T,'location.href');
-    if (!acceptsPage(id,url) || new URL(url).pathname !== editorPaths[id]) throw Error('编辑页已变化');
-    const params = [editorPaths[id],id,ctx.p];
-    const expr = `(${checkEditor.toString()})(...${JSON.stringify(params)},(${ad.readBack}),(${ctx.uploadProbe}),${ctx.durationSec},${!!ai && !!labels[id]},(${declaration}),${JSON.stringify(ctx.video.split('/').at(-1))},${JSON.stringify(owner||'')},${scroll})`;
-    const box = await evaluate(T,expr);
-    if (box?.why || !box) throw Error(box?.why || '未能核实发布按钮');
-    return id === 'xhs' ? xhsButton(T,box) : box;
-  };
+  const url = await evaluate(T,'location.href');
+  if (!acceptsPage(id,url) || new URL(url).pathname !== editorPaths[id]) throw Error('编辑页已变化');
+  const params = [editorPaths[id],id,ctx.p];
+  const expr = `(${checkEditor.toString()})(...${JSON.stringify(params)},(${ad.readBack}),(${ctx.uploadProbe}),${ctx.durationSec},${!!ai && !!labels[id]},(${declaration}),${JSON.stringify(ctx.video.split('/').at(-1))},${JSON.stringify(owner||'')},${scroll})`;
+  const box = await evaluate(T,expr);
+  if (box?.why || !box) throw Error(box?.why || '未能核实编辑页');
+  return box;
+}
+
+export async function checkManualEditor(tr,ctx,ad) {
+  if (tr.state.id!=='xhs' || ad.id!=='xhs') throw Error('手动发布平台不符');
+  await ctx.withFocus(async()=>{
+    const result=await readEditor(tr,ctx,ad,false);
+    if (!result.manual) throw Error('小红书编辑页未确认，请检查原页');
+  });
+}
+
+export async function submitOnce(tr, ctx, ad, reserve) {
+  const {id,tabId:T}=tr.state;
+  if (id==='xhs'||ad.id==='xhs') throw Error('小红书只能由本人手动发布');
+  const point=scroll=>readEditor(tr,ctx,ad,scroll);
   await ctx.withFocus(async()=>{
     await point(true);
     await sleep(180);
@@ -205,20 +170,19 @@ export async function submitOnce(tr, ctx, ad, reserve) {
     // before replying. Missing ack is terminal. Never retry mouse events.
     await reserve();
     const final = await point(false);
-    if (final.backendNodeId !== before.backendNodeId || Math.hypot(final.x-before.x,final.y-before.y)>2) throw Error('发布控件位置发生变化，请核实原页面');
+    if (![before.x,before.y,final.x,final.y].every(Number.isFinite) || Math.hypot(final.x-before.x,final.y-before.y)>2) throw Error('发布控件位置发生变化，请核实原页面');
     const pt = {x:final.x, y:final.y, button:'left',clickCount:1};
     await send(T,'Input.dispatchMouseEvent',{...pt,type:'mousePressed',buttons:1});
     await send(T,'Input.dispatchMouseEvent',{...pt,type:'mouseReleased',buttons:0});
   });
 }
 
-export async function submissionNotice(T,id) {
+export async function submissionNotice(T) {
   const read = `(()=>{
     const r=document.querySelector('wujie-app')?.shadowRoot||document;
     let t=r===document?document.body?.innerText||'':[...r.children].map(e=>e.innerText||'').join('\\n');
     for(const el of r.querySelectorAll('[contenteditable=true],.ql-editor,.input-editor,textarea')) if(el.innerText)t=t.replace(el.innerText,'');
-    return (${JSON.stringify(id)}==='xhs' && location.pathname==='/publish/success') ||
-      /^(?:发布成功|投稿成功|稿件投递成功|提交成功|发表成功|上传投稿成功|Your post was sent|你的帖子已发送)[!！。]?$/mi.test(t.trim()) ||
+    return /^(?:发布成功|投稿成功|稿件投递成功|提交成功|发表成功|上传投稿成功|Your post was sent|你的帖子已发送)[!！。]?$/mi.test(t.trim()) ||
       [...r.querySelectorAll('[role=alert],[role=status],.success-title,.weui-desktop-toast')].some(e=>/发布成功|发表成功|稿件投递成功|投稿成功/.test(e.innerText));
   })()`;
   return !!await waitFor(T,read,2800,110).catch(()=>false);
