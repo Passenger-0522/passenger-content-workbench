@@ -3,10 +3,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import https from 'node:https';
+import tls from 'node:tls';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { controller,controllerId } from './maitianSplit.mjs';
+import { createHash,randomUUID } from 'node:crypto';
 import { parseEnv } from 'node:util';
 import { mediaURL,renderArticle,type WechatArticle } from '../../src/maitianArticle.js';
-import { isChinaLocationText } from './maitianRunner.js';
+import { isChinaLocationText,getMaitianProxyConfig } from './maitianRunner.js';
 import { publicWechatLink } from './maitianReceipts.js';
 
 export class WechatPause extends Error {
@@ -71,39 +77,160 @@ function apiError(code:number){
     [48001,76022].includes(code)?'这个公众号未开放该接口。':'微信未确认本次操作，请核实原记录。';
   return new WechatPause(msg+'（微信 '+code+'）',code===40164?'网络待确认':'需核对',code);
 }
+const host='api.weixin.qq.com';
+const unavailable=():never=>pause('未确认微信接口连接为国内直连，已停止，未改用代理上传。','网络待确认');
+
+// A successful token request does not authorize a content route. Only this
+// fixed request may run before the split. Its reply lives for one job only.
+type Ticket={owner:string;access:string;until:number};
+const tickets=new WeakMap<AbortSignal,Ticket>();
+function parseReply(raw:string){
+  if(raw.length>4000000)throw Error();
+  // Preserve numeric publish IDs before JavaScript rounds them.
+  const obj=JSON.parse(raw.replace(/("publish_id"\s*:\s*)(\d+)(?=\s*[,}])/g,'$1"$2"'));
+  if(!obj||typeof obj!=='object'||Array.isArray(obj))throw Error();
+  if(obj.errcode!=null&&Number(obj.errcode)!==0)throw apiError(Number(obj.errcode)||-1);
+  return obj;
+}
+function tokenBody(cfg:ReturnType<typeof credentials>){
+  return JSON.stringify({grant_type:'client_credential',appid:cfg.appid,secret:cfg.secret,force_refresh:false});
+}
+function ticket(cfg:ReturnType<typeof credentials>,obj:any):Ticket{
+  if(typeof obj.access_token!=='string'||!obj.access_token)pause('微信未确认公众号身份。');
+  const ttl=Number(obj.expires_in);
+  return {owner:sha(tokenBody(cfg)),access:obj.access_token,
+    until:Date.now()+1000*(Number.isFinite(ttl)?Math.max(0,Math.min(ttl-60,7000)):300)};
+}
+export async function prepareWechatAuthorization(signal:AbortSignal){
+  if(signal.aborted)return;
+  if(process.env.NODE_ENV==='test'||process.env.VITEST)pause('隔离测试不会连接真实公众号。');
+  // With no active split, authenticate on the checked direct connection.
+  // Failure here can only lead to a fresh token request on that connection.
+  try{
+    const key=controllerId();
+    if(!key||getMaitianProxyConfig().mode!=='bypass_domestic')return;
+    const state:any=await controller('read',null,key);
+    if(!state.tun||state.mode!=='global')return;
+    const cfg=credentials();
+    const r=await fetch('https://api.weixin.qq.com/cgi-bin/stable_token',{
+      method:'POST',headers:{'content-type':'application/json; charset=utf-8',connection:'close'},
+      body:tokenBody(cfg),credentials:'omit',redirect:'error',cache:'no-store',
+      signal:AbortSignal.any([signal,AbortSignal.timeout(9500)])});
+    if(!r.ok)return;
+    const auth=ticket(cfg,parseReply(await r.text()));
+    signal.throwIfAborted();
+    tickets.set(signal,auth);
+    signal.addEventListener('abort',()=>tickets.delete(signal),{once:true});
+  }catch{ /* Retry authentication only on the verified direct connection. */ }
+}
+
+// Require the exact TLS socket, not just a successful probe of some other
+// hostname or an older connection. The request has not been written yet.
+type WechatFlow={type:string;port:string;target:string;host:string;direct:boolean;rule:boolean};
+export function verifiedWechatFlow(flows:WechatFlow[],port:number){
+  const candidates=flows.filter(f=>f.type==='TCP'&&f.port===String(port)&&f.target==='443');
+  if(!candidates.length)return 'pending';
+  const f=candidates[0];
+  return candidates.length===1&&f.host===host&&f.direct===true&&f.rule===true?'direct':'blocked';
+}
+async function checkSocket(socket:tls.TLSSocket,key:string,signal:AbortSignal){
+  if(!socket.authorized||!socket.localPort||socket.destroyed||key!==controllerId())unavailable();
+  if(key){
+    const state:any=await controller('read',null,key);
+    if(state.tun){
+      if(state.mode!=='rule')unavailable();
+      for(let i=0;i<5;i++){
+        const verdict=verifiedWechatFlow(await controller('list',null,key) as WechatFlow[],socket.localPort);
+        if(verdict==='direct')return;
+        if(verdict==='blocked')unavailable();
+        await delay(120,undefined,{signal});
+      }
+      unavailable();
+    }
+  }
+  // Native macOS without a TUN. Reject virtual interfaces and unknown routes.
+  if(process.platform!=='darwin'||!socket.remoteAddress)unavailable();
+  const family=socket.remoteFamily==='IPv6'?'-inet6':'-inet';
+  const {stdout}=await promisify(execFile)('/sbin/route',['-n','get',family,socket.remoteAddress],{signal,timeout:2500});
+  if(!/^\s*interface:\s*en\d+\s*$/m.test(stdout))unavailable();
+}
+
+async function directCall(url:URL,payload:any,signal:AbortSignal,guard:()=>Promise<void>){
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(25000)]);
+  deadline.throwIfAborted();
+  const key=controllerId();
+  const socket=tls.connect({host,servername:host,port:443,rejectUnauthorized:true,ALPNProtocols:['http/1.1']});
+  const cancel=()=>socket.destroy();
+  deadline.addEventListener('abort',cancel,{once:true});
+  const agent=new https.Agent({keepAlive:false,maxSockets:1});
+  // A disconnect during the asynchronous route check must not become
+  // an uncaught EventEmitter error or cause a reconnect on another route.
+  socket.on('error',()=>{});
+  try{
+    await new Promise<void>((resolve,reject)=>{
+      socket.once('secureConnect',resolve);
+      socket.once('error',reject);
+      socket.once('close',()=>reject(Error()));
+    });
+    await guard();
+    try{await checkSocket(socket,key,deadline);}catch{unavailable();}
+    deadline.throwIfAborted();
+    if(socket.destroyed||key!==controllerId())unavailable();
+    let body:Buffer,contentType:string;
+    if(Buffer.isBuffer(payload)){
+      const boundary='wx'+randomUUID().replaceAll('-','');
+      contentType='multipart/form-data; boundary='+boundary;
+      body=Buffer.concat([Buffer.from('--'+boundary+'\r\nContent-Disposition: form-data; name="media"; filename="image.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'),payload,Buffer.from('\r\n--'+boundary+'--\r\n')]);
+    }else{
+      contentType='application/json; charset=utf-8';
+      body=Buffer.from(JSON.stringify(payload));
+    }
+    let used=false;
+    agent.createConnection=()=>{
+      if(used||socket.destroyed)unavailable();
+      used=true;return socket;
+    };
+    const raw=await new Promise<string>((resolve,reject)=>{
+      const req=https.request(url,{method:'POST',agent,signal:deadline,
+        headers:{'content-type':contentType,'content-length':body.length,connection:'close'}},r=>{
+        const chunks:Buffer[]=[];
+        let bytes=0;
+        r.on('error',reject);
+        if(r.statusCode!==200){r.destroy();return reject(Error());}
+        r.on('data',(chunk:Buffer)=>{
+          bytes+=chunk.length;
+          if(bytes>4000000)r.destroy(Error());
+          else chunks.push(chunk);
+        });
+        r.once('end',()=>resolve(Buffer.concat(chunks).toString('utf8')));
+      });
+      req.once('error',reject);
+      req.once('socket',s=>{
+        if(s!==socket||!socket.authorized||socket.destroyed||deadline.aborted){req.destroy();return reject(Error());}
+        req.end(body);
+      });
+    });
+    return parseReply(raw);
+  }finally{deadline.removeEventListener('abort',cancel);agent.destroy();socket.destroy();}
+}
 export function officialAccount(signal:AbortSignal,guard:()=>Promise<void>):OfficialAccount {
   if(process.env.NODE_ENV==='test'||process.env.VITEST)pause('隔离测试不会连接真实公众号。');
   const cfg=credentials();
-  let access='',lastExit=0;
-  async function transport(){
-    await guard();
-    if(Date.now()-lastExit>12000){await accountRoute(signal);lastExit=Date.now();}
-  }
+  const warmed=tickets.get(signal);
+  tickets.delete(signal);
+  if(warmed&&warmed.owner!==sha(tokenBody(cfg)))pause('任务中公众号配置已变化，已停止。');
+  let auth=warmed;
+  let lastExit=0;
   async function call(api:Endpoint|'stable_token',payload:any){
     signal.throwIfAborted();
     if(api!=='stable_token'&&!paths.includes(api))pause('未授权的接口。');
+    await guard();
+    if(Date.now()-lastExit>12000){await accountRoute(signal);lastExit=Date.now();}
     const url=new URL('https://api.weixin.qq.com/cgi-bin/'+api);
-    if(api!=='stable_token')url.searchParams.set('access_token',access);
+    if(api!=='stable_token')url.searchParams.set('access_token',auth!.access);
     if(api==='material/add_material')url.searchParams.set('type','image');
-    try{
-      let body:string|FormData;
-      if(Buffer.isBuffer(payload)){
-        const form=new FormData();
-        form.append('media',new Blob([new Uint8Array(payload)],{type:'image/jpeg'}),'image.jpg');
-        body=form;
-      }else body=JSON.stringify(payload);
-      const response=await fetch(url,{method:'POST',body,headers:typeof body==='string'?{'content-type':'application/json; charset=utf-8',connection:'close'}:{connection:'close'},
-        cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(25000)])});
-      if(!response.ok)throw Error();
-      // WeChat sometimes returns a large numeric publish_id. Preserve it
-      // as a string before JS can round it.
-      const raw=await response.text();
-      if(raw.length>4000000)throw Error();
-      const obj=JSON.parse(raw.replace(/("publish_id"\s*:\s*)(\d+)(?=\s*[,}])/g,'$1"$2"'));
-      if(!obj||typeof obj!=='object'||Array.isArray(obj))throw Error();
-      if(obj.errcode!=null && Number(obj.errcode)!==0)throw apiError(Number(obj.errcode)||-1);
-      return obj;
-    }catch(e){
+    try{return await directCall(url,payload,signal,guard);}
+    catch(e){
       signal.throwIfAborted();
       if(e instanceof WechatPause)throw e;
       pause('微信接口未返回可核对的结果，请查原记录，不能重复提交。','连接中断');
@@ -112,17 +239,14 @@ export function officialAccount(signal:AbortSignal,guard:()=>Promise<void>):Offi
   return {
     fingerprint:sha(cfg.appid),
     async request(api,payload){
-      if(!access){
-        await transport();
-        const result=await call('stable_token',{...cfg,grant_type:'client_credential',force_refresh:false});
-        if(typeof result.access_token!=='string'||!result.access_token)pause('微信未确认公众号身份。');
-        access=result.access_token;
-      }
-      if(['media/uploadimg','material/add_material','draft/add','freepublish/submit'].includes(api))await transport();
+      if(!paths.includes(api))pause('未授权的接口。');
+      if(!auth||Date.now()>=auth.until)
+        auth=ticket(cfg,await call('stable_token',JSON.parse(tokenBody(cfg))));
       return call(api,payload);
     }
   };
 }
+
 
 export const wechatCrop=[
   {ratio:'2.35_1',x1:'0',y1:'0',x2:'0.701493',y2:'1'},
@@ -152,6 +276,13 @@ export function markupProof(html:string){
   if(!text||!images.length||images.some(v=>!mediaURL(v)))return;
   return {text,images:images.map(s=>new URL(s).pathname)};
 }
+// WeChat changes the final image size segment when saving a JPEG.
+// Preserve the complete namespace and asset ID. Never strip arbitrary
+// trailing numbers or match a set of URLs without respecting their order.
+function variants(pathname:string){
+  const match=/^(\/mmbiz_jpg\/[a-zA-Z0-9_-]+\/)(0|640)$/.exec(pathname);
+  return match?[match[1]+'0',match[1]+'640']:[pathname];
+}
 export function matchesNews(got:any,want:ReturnType<typeof wechatNews>,crop=true){
   if(!got||got.title!==want.title||got.digest!==want.digest||got.thumb_media_id!==want.thumb_media_id||
      got.article_type && got.article_type!=='news'||got.content_source_url)return false;
@@ -161,12 +292,13 @@ export function matchesNews(got:any,want:ReturnType<typeof wechatNews>,crop=true
         ['x1','y1','x2','y2'].every(k=>z[k]!=null&&z[k]!==''&&Math.abs(Number(z[k])-Number(w[k]))<=.001))))return false;
   }
   const one=markupProof(got.content),two=markupProof(want.content);
-  return Boolean(one&&two&&one.text===two.text&&JSON.stringify(one.images)===JSON.stringify(two.images));
+  return Boolean(one&&two&&one.text===two.text&&one.images.length===two.images.length&&
+    one.images.every((image,i)=>variants(two.images[i]).includes(image)));
 }
 export function newsProof(want:ReturnType<typeof wechatNews>){
   const proof=markupProof(want.content);
   if(!proof)pause('图文内容校验失败。');
-  return {title:want.title,digest:want.digest,...proof};
+  return {title:want.title,digest:want.digest,...proof,imagePaths:proof.images.map(variants)};
 }
 export type NewsProof=ReturnType<typeof newsProof>;
 export async function canFreePublish(w:OfficialAccount){

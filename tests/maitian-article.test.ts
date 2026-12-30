@@ -6,7 +6,7 @@ import { getDataDir } from '../server/db';
 import { normalizeArticle,renderArticle,validateArticle,mediaURL } from '../src/maitianArticle';
 import { articleSpec } from '../server/services/maitianArticle';
 import { runArticle,type ArticleJob } from '../server/services/maitianWeChat';
-import { officialAccount,serviceProbe,WechatPause,wechatNews,matchesNews,newsProof,canFreePublish } from '../server/services/maitianWeChatApi';
+import { prepareWechatAuthorization,verifiedWechatFlow,officialAccount,serviceProbe,WechatPause,wechatNews,matchesNews,newsProof,canFreePublish } from '../server/services/maitianWeChatApi';
 import { publicWechatLink,readReceipt,validWorkUrl,bundleReceipts } from '../server/services/maitianReceipts';
 import { parseArticleAnswer } from '../server/services/maitianArticleWriter';
 import { handoff } from '../scripts/maitian.mjs';
@@ -91,6 +91,47 @@ describe('单篇公众号图文',()=>{
     expect(matchesNews({...want,cover_info:{}},want)).toBe(false);
     expect(matchesNews({...want,content:want.content+'额外内容'},want)).toBe(false);
   });
+  it('接受微信 JPEG 原图与 640 尺寸互换，仍按顺序核对每一张图的标识',async()=>{
+    const {article,state,calls,run}=example();
+    const want=wechatNews(article,{thumb:'master',urls:Object.fromEntries(article.figures.map(f=>[f.key,cdn+f.key+'/0?wx_fmt=jpeg']))});
+    const resized=want.content.replaceAll('/0?','/640?');
+    expect(resized).not.toEqual(want.content);
+    expect(matchesNews({...want,content:resized},want)).toBe(true);
+    expect(matchesNews(want,{...want,content:resized})).toBe(true);
+    expect(newsProof(want).imagePaths[0]).toEqual(['/mmbiz_jpg/wxframe1/0','/mmbiz_jpg/wxframe1/640']);
+    for(const changed of [
+      resized.replace('/640?','/641?'),resized.replace('/640?','/640/extra?'),
+      resized.replace('wxframe1','wxframe2'),resized.replace('wxframe1','other'),
+      resized.replace('mmbiz_jpg','mmbiz_png'),resized.replace('mmbiz.qpic.cn','mmbiz.qpic.cn.invalid'),
+      resized.replace('wxframe1','tmp').replace('wxframe2','wxframe1').replace('tmp','wxframe2'),
+      resized.replace(/<img\b[^>]*>/,'')
+    ])expect(matchesNews({...want,content:changed},want)).toBe(false);
+    state.mutate=v=>({...v,content:v.content.replaceAll('/0?','/640?')});
+    expect((await run('draft')).draft).toBe(true);
+    calls.length=0;
+    expect((await run('draft')).draft).toBe(true);
+    expect(calls).toEqual(['draft/get']);
+    state.found=true;
+    state.news=state.mutate(state.news);
+    expect((await run()).row.status).toBe('published');
+    expect(calls).not.toContain('freepublish/submit');
+  });
+  it('只接受微信当前连接的唯一 DIRECT 规则，拒绝代理、错端口和重叠连接',async()=>{
+    const flow={type:'TCP',host:'api.weixin.qq.com',port:'31899',target:'443',direct:true,rule:true};
+    expect(verifiedWechatFlow([flow],31899)).toBe('direct');
+    expect(verifiedWechatFlow([flow],31900)).toBe('pending');
+    expect(verifiedWechatFlow([flow,flow],31899)).toBe('blocked');
+    for(const bad of [{rule:false},{direct:false},{host:'api.weixin.qq.com.invalid'},{type:'UDP'},{target:'80'}])
+      expect(verifiedWechatFlow([{...flow,...bad}],31899)).not.toBe('direct');
+    await expect(prepareWechatAuthorization(new AbortController().signal)).rejects.toThrow('隔离测试');
+  });
+  it('白名单拒绝后不重复上传或改走代理，不会写草稿或提交',async()=>{
+    const {state,run,calls}=example();
+    state.fail='media/uploadimg';state.code=40164;
+    await expect(run('draft')).rejects.toMatchObject({code:40164});
+    expect(calls).toEqual(['media/uploadimg']);
+  });
+
   it('只接受已取材秒数，模型不能指定平台、素材路径或触发发布',()=>{
     const {source}=example(),input={...raw,coverAt:1,figures:[{after:1,at:2,caption:'水面'},{after:2,at:3,caption:'桥头'}],action:'publish',articleMode:'publish',sourceKey:'wrong'};
     const material={duration:30,sourceKey:source,frames:[1,2,3].map(at=>({at,file:'frame-'+at+'.jpg'}))};

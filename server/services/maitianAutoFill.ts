@@ -10,7 +10,7 @@ import { activateCdpTab, assertMaitianProfile, launchMaitianChrome, listCdpTarge
 import { groupTargets, planTarget, requestedPlatforms, type Target } from './maitianPlan.js';
 import { articleAssets } from './maitianArticle.js';
 import { runArticle } from './maitianWeChat.js';
-import { officialAccount,WechatPause,pause } from './maitianWeChatApi.js';
+import { officialAccount,prepareWechatAuthorization,WechatPause,pause } from './maitianWeChatApi.js';
 import { wechatPortal } from './maitianWeChatPortal.js';
 import { isIllustrated } from '../../src/maitianArticle.js';
 import { syncOnUse } from './maitianRepo.js';
@@ -385,6 +385,12 @@ async function execute(run: Run, checkNetwork: boolean) {
   const waiting: Promise<void>[] = [];
   async function checkRoute() {
     if (!checkNetwork) return true;
+    if(run.targets.some(t=>t.id==='gzh'&&t.direct)){
+      // Before any platform changes the shared route, authorize this job
+      // without sending article data. No account information enters the job.
+      await prepareWechatAuthorization(run.signal.signal);
+      if(!isCurrent(run))return false;
+    }
     run.route = new DomesticRoute(job,run.targets.filter(t=>domestic(t.id)).map(t=>t.id),run.signal.signal);
     return run.route.check();
   }

@@ -34,7 +34,8 @@ export function wechatAction(step, proof, expectedOwner) {
       try{
         const u=new URL(im.getAttribute('data-src')||im.src,location.href);
         return /^https?:$/.test(u.protocol)&&!u.username&&!u.password&&!u.port&&
-          /^(?:mmbiz\d*\.qpic\.cn|mmbiz\.qlogo\.cn|mmbiz\.weixin\.qq\.com)$/.test(u.hostname)&&u.pathname===proof.images[i];
+          /^(?:mmbiz\d*\.qpic\.cn|mmbiz\.qlogo\.cn|mmbiz\.weixin\.qq\.com)$/.test(u.hostname)&&
+          (u.pathname===proof.images[i]||proof.imagePaths?.[i]?.includes(u.pathname)===true);
       }catch{return false;}
     });
   };

@@ -12,7 +12,13 @@ export function installArticleFixture(copy){
   const from=original.indexOf('async function accountRoute('),end=original.indexOf('export const wechatCrop=');
   assert(from>0&&end>from);
   const fake=String.raw`
+const warmed=new WeakSet();
+export async function prepareWechatAuthorization(signal){
+  if(process.env.NODE_ENV!=='test')throw Error('not isolated');
+  warmed.add(signal);
+}
 export function officialAccount(signal,guard){
+  if(!warmed.delete(signal))throw Error('missing per-job auth');
   if(process.env.NODE_ENV!=='test')throw Error('not isolated');
   const root=process.env.WORKBENCH_DATA_DIR;
   const file=path.join(root,'fixture-news.json');
@@ -26,7 +32,8 @@ export function officialAccount(signal,guard){
     }
     if(op==='draft/add'){
       if(value.articles?.length!==1)throw Error('single item expected');
-      fs.writeFileSync(file,JSON.stringify({news_item:value.articles}),{flag:'wx',mode:0o600});
+      const items=value.articles.map(a=>({...a,content:a.content.replaceAll('/0?wx_fmt=jpeg','/640?wx_fmt=jpeg')}));
+      fs.writeFileSync(file,JSON.stringify({news_item:items}),{flag:'wx',mode:0o600});
       return {media_id:'fake-draft'};
     }
     if(op==='draft/get'&&value.media_id==='fake-draft')return JSON.parse(fs.readFileSync(file,'utf8'));
@@ -150,6 +157,7 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   assert(draft.draftVerified&&!draft.published);assert.equal(attempts,0);
   assert.equal(ops().filter(n=>n==='draft/add').length,1);
   const news=read();
+  assert(news.content.includes('/640?wx_fmt=jpeg'));
   assert.equal(news.cover_info.crop_percent_list.length,2);
   assert(!news.content.includes('base64'));assert(!news.content.includes('file:'));
   console.log('WeChat preview, mobile markup, original preserved, isolated official draft + crops verified');
