@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getDataDir } from '../server/db';
 import { normalizeArticle,renderArticle,validateArticle,mediaURL } from '../src/maitianArticle';
 import { articleSpec } from '../server/services/maitianArticle';
+import { figureMatches } from '../server/services/maitianWeChatPortal';
 import { runArticle,type ArticleJob } from '../server/services/maitianWeChat';
 import { prepareWechatAuthorization,verifiedWechatFlow,officialAccount,serviceProbe,WechatPause,wechatNews,matchesNews,newsProof,canFreePublish } from '../server/services/maitianWeChatApi';
 import { publicWechatLink,readReceipt,validWorkUrl,bundleReceipts } from '../server/services/maitianReceipts';
@@ -209,6 +210,14 @@ describe('单篇公众号图文',()=>{
     state.block=true;await expect(run()).rejects.toThrow('线路');expect(readReceipt('gzh',source)).toBeUndefined();
     state.limit=0;await expect(canFreePublish(ctx.account)).rejects.toThrow('额度');
     expect(calls).not.toContain('freepublish/submit');expect(state.publishClicks).toBe(0);
+  });
+  it('公开页转码后逐图比较，拒绝错序、模糊匹配和缺图',()=>{
+    const one=Buffer.alloc(96*64*3,28),two=Buffer.alloc(96*64*3,210),close=Buffer.alloc(one.length,31);
+    expect(figureMatches(close,[one,two],0)).toBe(true);
+    expect(figureMatches(close,[one,two],1)).toBe(false);
+    expect(figureMatches(two,[one,two],0)).toBe(false);
+    expect(figureMatches(close,[one,one],0)).toBe(false);
+    expect(figureMatches(Buffer.alloc(0),[one,two],0)).toBe(false);
   });
   it('Gemini 单篇工具严格锁定版本、标题与公众号，有回执只核验',async()=>{
     const spec={bundle:'article-test',title:'河堤上的路灯',version:'v1'};

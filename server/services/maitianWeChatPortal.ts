@@ -1,5 +1,7 @@
+import {execFileSync} from 'node:child_process';
+import {getFfmpegPath} from './video.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CdpSocketClient,activateCdpTab,openCdpNewTab,assertMaitianProfile,closeCdpTab,listCdpTargets,withTempCdpTab } from './maitianRunner.js';
+import { type TempPageHandle,CdpSocketClient,activateCdpTab,openCdpNewTab,assertMaitianProfile,closeCdpTab,listCdpTargets,withTempCdpTab } from './maitianRunner.js';
 import { preferredOwner,publicWechatLink } from './maitianReceipts.js';
 import { acceptsPage } from './maitianOrigins.mjs';
 import { wechatAction } from './maitianWeChatPage.mjs';
@@ -21,6 +23,70 @@ function ensure(result:Result){
   if(kind==='blocked')pause('微信页面不符合已验证的单篇发表步骤，请在原页核对。',human);
   return kind;
 }
+// Published articles can be re-encoded under entirely new CDN IDs. In
+// that case compare only the rendered images inside the verified body.
+// Keep local pixels out of the page and all screenshots out of the ledger.
+function sample(data:Buffer){
+  const exe=getFfmpegPath();
+  if(!exe||data.length>16000000)throw Error('图片无法核对');
+  const rgb=execFileSync(exe,['-nostdin','-v','error','-protocol_whitelist','pipe','-i','pipe:0',
+    '-frames:v','1','-vf','scale=96:64:flags=area,format=rgb24','-f','rawvideo','pipe:1'],
+    {input:data,timeout:5000,stdio:'pipe'});
+  if(rgb.length!==96*64*3)throw Error('图像不完整');
+  return rgb;
+}
+
+// Compare colour at fixed positions, allowing a narrow crop offset from
+// browser scrollbar rounding. Both absolute error and figure order matter.
+export function figureMatches(actual:Buffer,sources:Buffer[],index:number){
+  if(!sources[index]||[actual,...sources].some(b=>b.length!==96*64*3))return false;
+  const errors=sources.map(src=>{
+    let best=Infinity;
+    for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
+      let sum=0,large=0;
+      for(let y=2;y<62;y++)for(let x=2;x<94;x++)for(let c=0;c<3;c++){
+        const diff=Math.abs(src[(y*96+x)*3+c]-actual[((y+dy)*96+x+dx)*3+c]);
+        sum+=diff;
+        if(diff>40)large++;
+      }
+      const pixels=60*92*3;
+      if(large/pixels<.06)best=Math.min(best,sum/pixels);
+    }
+    return best;
+  });
+  return errors[index]<10&&errors.every((err,j)=>j===index||err>errors[index]+1);
+}
+
+async function checkFigures(page:TempPageHandle,url:string,images:Buffer[],signal:AbortSignal){
+  const originals=images.map(sample);
+  for(let i=0;i<images.length;i++){
+    const locate=async(scroll:boolean)=>page.evaluate<any>('('+((index:number,move:boolean)=>{
+      if(location.origin!=='https://mp.weixin.qq.com')return;
+      const im=document.querySelectorAll<HTMLImageElement>('#js_content img')[index];
+      if(!im)return;
+      if(move)im.scrollIntoView({block:'center',behavior:'instant'});
+      if(!im.complete||im.naturalWidth<64||im.naturalHeight<64)return;
+      const src=new URL(im.currentSrc,location.href);
+      if(src.origin!=='https://mmbiz.qpic.cn'||src.username||src.password)return;
+      const r=im.getBoundingClientRect();
+      if(r.width<64||r.height<64||r.width>2048||r.height>4096||r.x<0||r.x+r.width>innerWidth||
+         Math.abs((r.width/r.height)/(im.naturalWidth/im.naturalHeight)-1)>.02||
+         document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)!==im)return;
+      return {x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height,scale:1};
+    }).toString()+')('+i+','+scroll+')');
+    await locate(true);
+    let clip;
+    for(let n=0;n<12&&!clip;n++){
+      await delay(n?260:620,undefined,{signal});
+      clip=await locate(false);
+    }
+    if(!clip||publicWechatLink(await page.getCurrentUrl())!==url)return false;
+    const shot=await page.send<{data:string}>('Page.captureScreenshot',{format:'png',clip,captureBeyondViewport:true});
+    if(!figureMatches(sample(Buffer.from(shot.data,'base64')),originals,i))return false;
+  }
+  return publicWechatLink(await page.getCurrentUrl())===url;
+}
+
 export function wechatPortal(port:number,signal:AbortSignal,progress:ArticleJob['progress'],guard:ArticleJob['guard']):Portal {
   const owner=preferredOwner('gzh');
   const sleep=(ms:number)=>delay(ms,undefined,{signal});
@@ -179,7 +245,7 @@ export function wechatPortal(port:number,signal:AbortSignal,progress:ArticleJob[
         if(r.kind==='matched')return {status:'submitted'};
       }finally{if(!leave)await closeCdpTab(port,id);}
     },
-    async live(url,proof){
+    async live(url,proof,images){
       if(!url||publicWechatLink(url)!==url)return false;
       signal.throwIfAborted();
       await assertMaitianProfile(port);
@@ -189,6 +255,10 @@ export function wechatPortal(port:number,signal:AbortSignal,progress:ArticleJob[
             if(publicWechatLink(await page.getCurrentUrl())!==url)return false;
             const r=await page.evaluate<Result>(code('live',proof,owner));
             if(r?.kind==='live')return true;
+            if(r?.kind==='compare-figures'){
+              if(!images||images.length!==proof.images.length||!await checkFigures(page,url,images,signal))return false;
+              return (await page.evaluate<Result>(code('live',proof,owner)))?.kind==='compare-figures';
+            }
             if(r?.kind==='blocked')return false;
             await sleep(470);
           }

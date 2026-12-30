@@ -27,7 +27,7 @@ export function wechatAction(step, proof, expectedOwner) {
     e.click();
     return {kind:next};
   };
-  const matchBody=(container,editing=false)=>{
+  const matchBody=(container,editing=false,rendered=false)=>{
     if(!container||container.querySelector('iframe,video,audio,object,embed,a[href]')||compact(container.textContent)!==proof.text)return false;
     const imgs=[...container.querySelectorAll('img')].filter(im=>!(editing&&im.className==='ProseMirror-separator'&&
       !['src','data-src','srcset','data-original','onerror','onload'].some(k=>im.hasAttribute(k))));
@@ -36,7 +36,8 @@ export function wechatAction(step, proof, expectedOwner) {
         const u=new URL(im.getAttribute('data-src')||im.src,location.href);
         return /^https?:$/.test(u.protocol)&&!u.username&&!u.password&&!u.port&&
           /^(?:mmbiz\d*\.qpic\.cn|mmbiz\.qlogo\.cn|mmbiz\.weixin\.qq\.com)$/.test(u.hostname)&&
-          (u.pathname===proof.images[i]||proof.imagePaths?.[i]?.includes(u.pathname)===true);
+          (rendered?u.origin==='https://mmbiz.qpic.cn'&&/^\/(?:sz_)?mmbiz_jpg\/[A-Za-z0-9_-]{8,200}\/(?:0|640)$/.test(u.pathname):
+           u.pathname===proof.images[i]||proof.imagePaths?.[i]?.includes(u.pathname)===true);
       }catch{return false;}
     });
   };
@@ -45,9 +46,10 @@ export function wechatAction(step, proof, expectedOwner) {
     const h=single(all(document,'#activity-name,h1.rich_media_title'));
     const body=single(all(document,'#js_content'));
     const owner=single(all(document,'#js_name,.rich_media_meta_nickname a'));
-    const ok=txt(h)===compact(proof.title)&&matchBody(body)&&
+    const ok=txt(h)===compact(proof.title)&&
       (!expectedOwner||txt(owner)===compact(expectedOwner))&&!all(document,'#js_verify,.weui-msg__title,.verify_area').length;
-    return {kind:ok?'live':'unverified'};
+    if(ok&&matchBody(body))return {kind:'live'};
+    return {kind:ok&&matchBody(body,false,true)?'compare-figures':'unverified'};
   }
   if(location.pathname!=='/'&&!location.pathname.startsWith('/cgi-bin/'))return {kind:'blocked'};
   const dialogList=all(document,'[role=dialog],.weui-desktop-dialog,.weui-desktop-dialog__wrp,.dialog,.weui-desktop-popover');

@@ -14,7 +14,7 @@ import { pause,matchesNews,newsProof,entryId,wechatNews,findPublished,canFreePub
 export type Portal = {
   publish:(proof:NewsProof,checkDraft:()=>Promise<void>,reserve:()=>Promise<void>,submitted:()=>void)=>Promise<void>;
   find:(proof:NewsProof)=>Promise<{url?:string;status?:'review'|'rejected'|'submitted'}|undefined>;
-  live:(url:string,proof:NewsProof)=>Promise<boolean>;
+  live:(url:string,proof:NewsProof,images?:Buffer[])=>Promise<boolean>;
 };
 export type ArticleJob = {
   edition:{article:WechatArticle; images:Record<string,Buffer>; digest:string};
@@ -156,6 +156,7 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
   const want=prior?wechatNews(article,local):await prepareDraft(ctx,local,save);
   if(mode==='draft')return {draft:true};
   const proof=newsProof(want,article.aiGenerated);
+  const originals=article.figures.map(f=>ctx.edition.images[f.key]);
   const checkDraft=()=>checkRemote(account,local,want);
   let reserved=!!prior,accepted=false;
   const reserve=async()=>{
@@ -176,7 +177,7 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
     if(local.method==='api'){
       const existing=await findPublished(account,want);
       if(existing){
-        if(!(await portal.live(existing,proof)))pause('找到同名记录，公开页面未能核对，已拦截重复发表。');
+        if(!(await portal.live(existing,proof,originals)))pause('找到同名记录，公开页面未能核对，已拦截重复发表。');
         const at=new Date().toISOString();
         return {row:importReceipt({...meta,at,checkedAt:at,status:'published',url:existing})};
       }
@@ -199,7 +200,7 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
     }
   }else progress('核验中','已有提交记录，本次只回读，不再次上传、存稿或发表。');
 
-  let candidate=prior?.url;
+  let candidate=prior?.url,readbacks=0;
   let last:ReleaseRow['status']|undefined;
   for(const ms of ctx.pauseMs||[0,2000,5000,9000,15000,22000,30000,45000,60000,90000]){
     signal.throwIfAborted();
@@ -217,7 +218,12 @@ export async function runArticle(ctx:ArticleJob):Promise<{draft?:true;row?:Relea
       }
       candidate=publicWechatLink(found?.url);
     }
-    if(candidate&&await portal.live(candidate,proof))return {row:record('published',candidate)};
+    if(candidate){
+      if(await portal.live(candidate,proof,originals))return {row:record('published',candidate)};
+      // Review may take minutes. A definitive URL with a mismatched page
+      // only gets a short retry window and never a fresh submission.
+      if(++readbacks>=3)break;
+    }
   }
   if(last==='review')return {row:record('review')};
   if(last==='submitted')return {row:record('submitted')};

@@ -133,10 +133,13 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   const ops=()=>fs.readFileSync(path.join(data,'fixture-calls.txt'),'utf8').trim().split('\n');
   await editor.unrouteAll({behavior:'wait'});
   let continues=0,reads=0;
+  const reencoded=new Map();
   await editor.exposeFunction('fakeContinue',()=>{continues++});
   await editor.exposeFunction('fakeSubmit',mass=>{attempts++;if(mass)notices++;});
   await editor.route('**/*',route=>{
     const request=route.request(),u=new URL(request.url());
+    if(request.resourceType()==='image'&&reencoded.has(u.href))
+      return route.fulfill({contentType:'image/jpeg',body:reencoded.get(u.href)});
     if(request.resourceType()!=='document')return route.abort();
     const render=body=>route.fulfill({status:200,contentType:'text/html;charset=utf-8',body});
     if(u.hostname==='whois.pconline.com.cn')return route.fulfill({json:{ip:'192.0.2.1',addr:'中国 浙江'}});
@@ -146,7 +149,12 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
     if(u.pathname==='/')return render(currentHome(read(),continues?(++reads===1?'review':'published'):null));
     if(u.pathname==='/cgi-bin/home')return render(currentHome(read(),'review'));
     if(u.pathname==='/cgi-bin/appmsg')return render(currentEditor(read()));
-    if(u.href===testLink)return render(composePage(read(),'live'));
+    if(u.href===testLink){
+      if(!reencoded.size)return render(composePage(read(),'live'));
+      const news=read(),urls=[...reencoded.keys()];
+      let i=0;
+      return render(layout(news,news.content.replace(/https:\/\/mmbiz\.qpic\.cn\/mmbiz_jpg\/[^"]+/g,()=>urls[i++])));
+    }
     return render(composePage(read(),({'/cgi-bin/drafts':'draft','/cgi-bin/appmsg_edit':'edit','/cgi-bin/records':'records'})[u.pathname]||'login'));
   });
   const original=path.join(data,'maitian-bundles','ready-clip'),old=fs.readFileSync(path.join(original,'publish.json'));
@@ -204,6 +212,10 @@ export async function exerciseArticle({editor,data,copy,incoming,post,cli,ui,bas
   assert.equal(result.published,true);assert.equal(attempts,1);assert.equal(notices,0);assert.equal(result.receipts[0].url,testLink);
   assert.equal(ops().filter(n=>n==='draft/add').length,1);
   const initial=ops();await restart();
+  for(const [i,fig] of meta.articleDraft.figures.entries()){
+    const img=fs.readFileSync(path.join(d,meta.covers[fig.key]));
+    reencoded.set('https://mmbiz.qpic.cn/sz_mmbiz_jpg/encodedImage'+i+'/640',img);
+  }
   const verified=(await cli(...args,d,'gzh','--verify')).at(-1);
   assert(verified.published&&verified.receipts[0].url===testLink);
   const reused=(await cli(...args,d,'gzh','--publish')).at(-1);
